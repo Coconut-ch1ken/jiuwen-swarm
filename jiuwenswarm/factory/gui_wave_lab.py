@@ -512,8 +512,9 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     if fresh:
         stock['runtime_libraries'] = fresh['stock']['runtime_libraries']
     candidates = {row['id']: row for row in contenders}
-    started = time.monotonic()
-    with _lab_gpu_locks(gpus, on_stage), cdr_fast_build.paired_gpu_sweep(gpus, resident=resident) as (pool, sessions):
+    with (_lab_gpu_locks(gpus, on_stage),
+          cdr_fast_build.paired_gpu_sweep(gpus, resident=resident) as (pool, sessions)):
+        started = time.monotonic()
         if managed_runtime and (len(candidates) != len(contenders) or stock['id'] in candidates):
             raise ValueError('Duplicate Bluezone candidate identity')
         if fast_screen:
