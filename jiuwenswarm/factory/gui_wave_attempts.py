@@ -37,7 +37,7 @@ _REMEDIES = {
     'iteration_exhausted': 'Scheduler stopped with iteration_exhausted. Check the paused node and its budget.',
     'incomplete_delivery': 'Factory did not finish all requested deliveries. Check the failed batches before retrying.',
     'scheduler_replan': 'Scheduler paused for replanning. Review the revised plan and source scope before retrying.',
-    'model_bridge_unavailable': 'The agent could not reach the model after retries. Check model availability before retrying.',
+    'model_bridge_unavailable': 'The model request failed. Check model availability before retrying.',
     'report_mismatch': 'Lab report does not match the submitted campaign',
     'worker_exited': 'The worker stopped without a wave result. Check the last recorded stage.',
     'worker_timeout': 'The worker exceeded its execution budget. Check the last recorded stage.',
@@ -56,6 +56,13 @@ def diagnostic(code, stage, exit_code=None):
     return row
 
 
+def model_bridge_failed(error) -> bool:
+    text = error.lower() if isinstance(error, str) else ''
+    return any(marker in text for marker in (
+        'model bridge retries exhausted', 'model bridge unavailable after', 'model_transport_failed',
+    ))
+
+
 def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
     """Classify legacy worker errors without copying exception text, argv or paths."""
     text = str(error).lower()
@@ -65,7 +72,7 @@ def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
         return diagnostic('iteration_exhausted', 'factory')
     if text.startswith('scheduler did not settle ') and re.search(r': replan (?:request )?[0-9a-f]{32}:', text):
         return diagnostic('scheduler_replan', 'factory')
-    if 'model bridge retries exhausted' in text or 'model bridge unavailable after' in text:
+    if model_bridge_failed(text):
         return diagnostic('model_bridge_unavailable', 'factory' if text.startswith('scheduler did not settle ') else stage)
     if 'clone' in text and ('git' in text or 'source' in text):
         code = re.search(r'(?:exit(?:ed)?(?: (?:code|status))?|returned non-zero exit status|returncode)\s*[=:]?\s*(\d{1,3})\b', text)
