@@ -17,6 +17,7 @@ import {
 import {
   activePoolSummary,
   defaultModelForProvider,
+  isProviderOAuthEnabled,
   providerBadgeSpec,
   providerDisplayTitle,
   providerErrorHint,
@@ -1075,4 +1076,9 @@ test('Cockpit Model Settings route and provider summary helpers support Codex + 
   assert.equal(providerBadgeSpec({ ...snap.providers.gemini, quota_status: 'depleted' }).label, 'Quota Depleted');
   assert.match(providerErrorHint('CLI_NOT_INSTALLED', 'gemini') ?? '', /gemini-cli/);
   assert.match(providerErrorHint('QUOTA_DEPLETED', 'codex') ?? '', /Google \/ Gemini/);
+  assert.match(providerErrorHint('OAUTH_DISABLED', 'gemini') ?? '', /FACTORY_GEMINI_ALLOW_OAUTH=1/);
+  assert.match(providerErrorHint('LOGIN_EXPIRED', 'gemini') ?? '', /5 minutes/);
+  assert.equal(isProviderOAuthEnabled({ ...snap.providers.gemini, oauth_enabled: false }), false);
+  assert.equal(isProviderOAuthEnabled({ ...snap.providers.gemini, oauth_enabled: true }), true);
+  assert.equal(isProviderOAuthEnabled(snap.providers.codex), true);
 });

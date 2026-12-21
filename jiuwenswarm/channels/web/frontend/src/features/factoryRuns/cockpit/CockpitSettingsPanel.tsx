@@ -27,6 +27,7 @@ import {
 import {
   activePoolSummary,
   defaultModelForProvider,
+  isProviderOAuthEnabled,
   providerBadgeSpec,
   providerDisplayTitle,
   providerErrorHint,
@@ -306,10 +307,12 @@ export function CockpitSettingsPanel({
     const isBusy = busyProvider === provider;
     const isSignedIn = Boolean(status?.logged_in || status?.state === 'ready');
     const isSigningIn = status?.state === 'signing_in';
+    const oauthAllowed = isProviderOAuthEnabled(status);
+    const geminiApiKeyVisible = provider === 'gemini' && (showGeminiApiKey || (!oauthAllowed && !isSignedIn));
     const models = status?.models?.length
       ? status.models
       : provider === 'gemini'
-        ? ['gemini-2.5-pro', 'gemini-2.5-flash']
+        ? ['gemini-3.1-pro-preview', 'gemini-3-pro-preview', 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-2.5-pro']
         : ['gpt-6.2-sol', 'gpt-5.4', 'gpt-5.3-codex'];
     const currentModel = models.includes(selectedModels[provider]) ? selectedModels[provider] : models[0];
     const testRes = testResults[provider];
@@ -526,10 +529,15 @@ export function CockpitSettingsPanel({
           {!isSignedIn ? (
             <button
               type="button"
-              className="ck-btn ck-btn-l1"
-              disabled={isBusy}
+              className={`ck-btn ${oauthAllowed ? 'ck-btn-l1' : 'ck-btn-ghost'}`}
+              disabled={isBusy || !oauthAllowed}
               onClick={() => void handleStartLogin(provider)}
               data-testid={`provider-login-${provider}`}
+              title={
+                !oauthAllowed
+                  ? 'Google OAuth is disabled by server policy (set FACTORY_GEMINI_ALLOW_OAUTH=1 on the host to enable).'
+                  : undefined
+              }
               style={{ padding: '9px 15px', fontSize: 12.8 }}
             >
               <LogIn size={13} aria-hidden />
@@ -537,7 +545,9 @@ export function CockpitSettingsPanel({
                 {isBusy
                   ? 'Opening…'
                   : provider === 'gemini'
-                    ? 'Sign In with Google / Gemini'
+                    ? oauthAllowed
+                      ? 'Sign In with Google / Gemini'
+                      : 'Google OAuth Disabled by Server'
                     : 'Sign In with Codex'}
               </span>
             </button>
@@ -584,30 +594,39 @@ export function CockpitSettingsPanel({
           )}
         </div>
 
-        {/* Optional Gemini API Key fallback (tucked cleanly so OAuth stays the obvious primary path) */}
+        {/* Gemini API Key sign-in (expanded automatically when host disables OAuth) */}
         {provider === 'gemini' && (
           <div>
-            <button
-              type="button"
-              onClick={() => setShowGeminiApiKey((v) => !v)}
-              data-testid="provider-toggle-apikey-gemini"
-              style={{
-                background: 'none',
-                border: 'none',
-                padding: 0,
-                color: '#2563eb',
-                fontSize: 11.8,
-                fontWeight: 700,
-                cursor: 'pointer',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 4,
-              }}
-            >
-              <KeyRound size={12} aria-hidden />
-              <span>{showGeminiApiKey ? 'Hide Gemini API Key option' : 'Or sign in with a Gemini API Key'}</span>
-            </button>
-            {showGeminiApiKey && (
+            {!oauthAllowed && !isSignedIn ? (
+              <div
+                data-testid="provider-oauth-policy-note-gemini"
+                style={{ fontSize: 11.8, color: '#475569', marginBottom: 6, lineHeight: 1.45 }}
+              >
+                Shared-host policy has Google browser OAuth turned off by default. Paste a <strong>Gemini API Key</strong> below to connect immediately (or set <code>FACTORY_GEMINI_ALLOW_OAUTH=1</code> on the server to enable OAuth).
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowGeminiApiKey((v) => !v)}
+                data-testid="provider-toggle-apikey-gemini"
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  padding: 0,
+                  color: '#2563eb',
+                  fontSize: 11.8,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                }}
+              >
+                <KeyRound size={12} aria-hidden />
+                <span>{showGeminiApiKey ? 'Hide Gemini API Key option' : 'Or sign in with a Gemini API Key'}</span>
+              </button>
+            )}
+            {geminiApiKeyVisible && (
               <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
                 <input
                   type="password"
