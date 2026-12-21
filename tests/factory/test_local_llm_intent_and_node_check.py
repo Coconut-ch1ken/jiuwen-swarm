@@ -76,3 +76,18 @@ obligations:
     assert obs["O3"]["observe"] == "Keep parity"
     assert obs["O3"]["judged_by"] == "comparison"
     assert obs["O3"]["verdict"] == {"rule": "Exact parity", "instrument": "parity harness"}
+
+
+def test_planner_configured_max_rounds_reads_env_and_clamps(monkeypatch):
+    from jiuwenswarm.factory import ai_planner
+
+    monkeypatch.delenv('FACTORY_PLANNER_MAX_ROUNDS', raising=False)
+    assert ai_planner.configured_max_rounds() == 5
+    monkeypatch.setenv('FACTORY_PLANNER_MAX_ROUNDS', '8')
+    assert ai_planner.configured_max_rounds() == 8
+    monkeypatch.setenv('FACTORY_PLANNER_MAX_ROUNDS', '99')
+    assert ai_planner.configured_max_rounds() == 15
+    monkeypatch.setenv('FACTORY_PLANNER_MAX_ROUNDS', '0')
+    assert ai_planner.configured_max_rounds() == 1
+    monkeypatch.setenv('FACTORY_PLANNER_MAX_ROUNDS', 'bad')
+    assert ai_planner.configured_max_rounds() == 5
