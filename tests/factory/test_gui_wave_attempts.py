@@ -413,7 +413,8 @@ def test_timeout_preserves_a_failure_written_before_cleanup(launch, monkeypatch,
         assert attempt['error_id'] == 'worker_timeout'
 
 
-def test_stop_keeps_worker_ownership_if_the_campaign_file_was_replaced(launch, tmp_path):
+def test_stop_keeps_worker_ownership_if_the_campaign_file_was_replaced(launch, tmp_path, monkeypatch):
+    monkeypatch.setenv('FACTORY_MAX_CONCURRENT_RUNS', '1')
     controller, campaign_id = launch('held_success', iterations=2)
     wave = tmp_path / wave_id(campaign_id, 1)
     ledger = tmp_path / '.campaigns' / f'{campaign_id}.json'
@@ -426,8 +427,10 @@ def test_stop_keeps_worker_ownership_if_the_campaign_file_was_replaced(launch, t
         waiting = controller.stop_after_current(campaign_id)
         assert waiting['status'] == 'stopping_after_current'
         assert waiting['wave_attempts'][0]['status'] == 'running'
-        with pytest.raises(ValueError, match='already running'):
-            controller.start_campaign({'prompt': 'Another campaign'})
+        queued = controller.start_campaign({'prompt': 'Another campaign'})
+        assert queued['status'] == 'queued'
+        assert campaign_id in controller.status()['active_campaign_ids']
+        controller.stop_after_current(queued['campaign_id'])
     finally:
         if wave.is_dir():
             (wave / 'release').touch()

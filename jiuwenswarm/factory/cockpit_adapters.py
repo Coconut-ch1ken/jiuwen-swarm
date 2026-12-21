@@ -10,7 +10,7 @@ Adapters strictly preserve process isolation and security boundaries:
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
@@ -4359,8 +4359,130 @@ class ContinuousRunController:
         self._campaigns: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
         self._active_id: str | None = None
+        self._active_ids: set[str] = set()
+        self._queue: deque[str] = deque()
+        self._queued_launches: dict[str, tuple[list[str] | None, Any]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._history: dict[str, attempts.CampaignHistory] = {}
+
+    @staticmethod
+    def max_concurrent_runs() -> int:
+        raw = os.environ.get('FACTORY_MAX_CONCURRENT_RUNS', '2')
+        try:
+            value = int(str(raw).strip())
+        except (TypeError, ValueError):
+            value = 2
+        return max(1, value)
+
+    @staticmethod
+    def _capture_model_snapshot() -> dict[str, Any]:
+        """Freeze active FACTORY_*_MODEL env + routing.json at campaign submit time."""
+        env_models: dict[str, str] = {
+            key: str(val).strip()
+            for key, val in os.environ.items()
+            if key.startswith('FACTORY_') and key.endswith('_MODEL') and str(val or '').strip()
+        }
+        default_model = ''
+        role_models: dict[str, str] = {}
+        try:
+            from jiuwenswarm.server.runtime.model_pool import default_pool_root
+
+            routing_path = default_pool_root() / 'routing.json'
+            if routing_path.is_file():
+                data = json.loads(routing_path.read_text(encoding='utf-8'))
+                if isinstance(data, dict):
+                    default_model = str(data.get('default_model') or '').strip()
+                    raw_roles = data.get('role_models')
+                    if isinstance(raw_roles, dict):
+                        role_models = {
+                            str(k): str(v).strip()
+                            for k, v in raw_roles.items()
+                            if str(v or '').strip()
+                        }
+        except Exception:  # noqa: BLE001
+            pass
+
+        if default_model:
+            for env_key in (
+                'FACTORY_AGENT_MODEL',
+                'FACTORY_ACTOR_MODEL',
+                'FACTORY_INTENT_MODEL',
+                'FACTORY_PLANNER_MODEL',
+                'FACTORY_SCHEDULER_MODEL',
+                'FACTORY_REVIEW_MODEL',
+            ):
+                env_models[env_key] = default_model
+
+        for role_key, env_key in (
+            ('intent', 'FACTORY_INTENT_MODEL'),
+            ('planner', 'FACTORY_PLANNER_MODEL'),
+            ('scheduler', 'FACTORY_SCHEDULER_MODEL'),
+            ('actor', 'FACTORY_ACTOR_MODEL'),
+            ('reviewer', 'FACTORY_REVIEW_MODEL'),
+        ):
+            val = role_models.get(role_key)
+            if val:
+                env_models[env_key] = val
+
+        return {
+            'default_model': default_model or None,
+            'role_models': dict(sorted(role_models.items())),
+            'env': dict(sorted(env_models.items())),
+        }
+
+    def _prune_active_locked(self) -> None:
+        live = {
+            cid for cid in self._active_ids
+            if cid in self._campaigns and self._campaigns[cid].get('status') in {'running', 'stopping_after_current'}
+        }
+        self._active_ids = live
+        if self._active_id not in live:
+            self._active_id = next((cid for cid in reversed(self._order) if cid in live), None)
+
+    def _launch_campaign_thread_locked(
+        self,
+        campaign_id: str,
+        command: list[str] | None,
+        claim: Any,
+        *,
+        start: int = 1,
+        latest_winner: str | None = None,
+    ) -> None:
+        self._active_ids.add(campaign_id)
+        self._active_id = campaign_id
+        thread = threading.Thread(
+            target=self._run_claimed_campaign,
+            args=(campaign_id, command, claim, start, latest_winner),
+            name=f'cockpit-{campaign_id}',
+            daemon=True,
+        )
+        self._threads[campaign_id] = thread
+        try:
+            thread.start()
+        except BaseException:
+            self._active_ids.discard(campaign_id)
+            self._prune_active_locked()
+            self._threads.pop(campaign_id, None)
+            if claim is not None:
+                claim.__exit__(*sys.exc_info())
+            raise
+
+    def _drain_queue_locked(self) -> None:
+        self._prune_active_locked()
+        limit = self.max_concurrent_runs()
+        while self._queue and len(self._active_ids) < limit:
+            next_id = self._queue.popleft()
+            launch = self._queued_launches.pop(next_id, None)
+            next_camp = self._campaigns.get(next_id)
+            if next_camp is None or next_camp.get('status') != 'queued' or launch is None:
+                continue
+            command, claim = launch
+            now = time.time()
+            next_camp['status'] = 'running'
+            next_camp['updated_at'] = now
+            next_camp['updated_at_iso'] = iso_utc(now)
+            self._save_campaign(next_camp)
+            self._launch_campaign_thread_locked(next_id, command, claim)
 
     def _save_campaign(self, campaign, *, stopping=False):
         history = self._history.get(campaign['campaign_id'])
@@ -4480,6 +4602,8 @@ class ContinuousRunController:
         pack_id: str | None = raw_pack_id or None
         raw_model_path = str(payload.get('model_path') or '').strip()
         model_path: str | None = raw_model_path or None
+        raw_submitted_by = str(payload.get('submitted_by') or '').strip()
+        submitted_by: str | None = re.sub(r'[\x00-\x1f\x7f]+', '', raw_submitted_by)[:160] if raw_submitted_by else None
         if model_id and len(model_id) > 160:
             raise ValueError('model_id is too long')
         if pack_id and len(pack_id) > 160:
@@ -4487,6 +4611,7 @@ class ContinuousRunController:
         if model_path and len(model_path) > 512:
             raise ValueError('model_path is too long')
 
+        model_snapshot = self._capture_model_snapshot()
         now = time.time()
         campaign_id = f"crun-{uuid.uuid4().hex[:12]}"
         if release_gate:
@@ -4530,6 +4655,8 @@ class ContinuousRunController:
             **({'model_path': model_path} if model_path else {}),
             **({'profiling': profiling or {'profile_tier': 'off'}} if profile_options else {}),
             **({'bluezone_resident': True} if resident else {}),
+            'submitted_by': submitted_by,
+            'model_snapshot': model_snapshot,
             'carry_over_best': carry_over_best,
             'initial_parent_winner': initial_parent,
             'status': 'running',
@@ -4561,10 +4688,7 @@ class ContinuousRunController:
                 return previous
         campaign['execution_mode'] = 'live' if command else 'declarative'
         with self._lock:
-            if self._active_id and self._active_id in self._campaigns:
-                active = self._campaigns[self._active_id]
-                if active.get('status') in {'running', 'stopping_after_current'}:
-                    raise ValueError(f"Continuous run {self._active_id} is already running; stop it before starting another.")
+            self._prune_active_locked()
             if fresh:
                 campaign[fresh_bluezone.MODE] = fresh_bluezone.preflight(self._wave_executor.root).identity
             claim = self.release_campaigns.claim() if release_gate else None
@@ -4590,25 +4714,21 @@ class ContinuousRunController:
             self._campaigns[campaign_id] = campaign
             self._order.append(campaign_id)
             if len(self._order) > 16:
-                evict = self._order.pop(0)
-                if evict != campaign_id:
-                    self._campaigns.pop(evict, None)
-                    self._threads.pop(evict, None)
-                    self._history.pop(evict, None)
-            self._active_id = campaign_id
-            thread = threading.Thread(
-                target=self._run_claimed_campaign,
-                args=(campaign_id, command, claim),
-                name=f'cockpit-{campaign_id}',
-                daemon=True,
-            )
-            self._threads[campaign_id] = thread
-            try:
-                thread.start()
-            except BaseException:
-                if claim is not None:
-                    claim.__exit__(*sys.exc_info())
-                raise
+                for evict in list(self._order):
+                    if evict != campaign_id and evict not in self._active_ids and evict not in self._queue:
+                        self._order.remove(evict)
+                        self._campaigns.pop(evict, None)
+                        self._threads.pop(evict, None)
+                        self._history.pop(evict, None)
+                        self._queued_launches.pop(evict, None)
+                        break
+            if len(self._active_ids) >= self.max_concurrent_runs():
+                campaign['status'] = 'queued'
+                self._queue.append(campaign_id)
+                self._queued_launches[campaign_id] = (command, claim)
+                self._save_campaign(campaign)
+                return self._snapshot_campaign(campaign)
+            self._launch_campaign_thread_locked(campaign_id, command, claim)
             return self._snapshot_campaign(campaign)
 
     def _resume_campaign(self, campaign_id):
@@ -4616,8 +4736,8 @@ class ContinuousRunController:
             campaign = self._campaigns.get(campaign_id)
             if not campaign or campaign.get('status') != 'awaiting_lifecycle':
                 raise ValueError('Only a campaign awaiting lifecycle eligibility can be resumed')
-            active = self._campaigns.get(self._active_id) or {}
-            if active.get('status') in {'running', 'stopping_after_current'}:
+            self._prune_active_locked()
+            if len(self._active_ids) >= self.max_concurrent_runs():
                 raise ValueError('Another continuous run is already active')
             command = self._wave_executor.command_for(campaign['target_profile'])
             if not command:
@@ -4626,11 +4746,7 @@ class ContinuousRunController:
             latest = next((item['best_candidate_id'] for item in reversed(campaign['iterations'][:index - 1])
                            if item.get('best_candidate_id')), None)
             campaign['status'] = 'running'
-            self._active_id = campaign_id
-            thread = threading.Thread(target=self._run_claimed_campaign, args=(campaign_id, command, None, index, latest),
-                                      name=f'cockpit-{campaign_id}', daemon=True)
-            self._threads[campaign_id] = thread
-            thread.start()
+            self._launch_campaign_thread_locked(campaign_id, command, None, start=index, latest_winner=latest)
             return self._snapshot_campaign(campaign)
 
     def _run_claimed_campaign(self, campaign_id, command, claim, start=1, latest_winner=None):
@@ -4654,6 +4770,9 @@ class ContinuousRunController:
                         self.release_campaigns.save(self._campaigns[campaign_id])
                 finally:
                     claim.__exit__(None, None, None)
+            with self._lock:
+                self._active_ids.discard(campaign_id)
+                self._drain_queue_locked()
 
     def _execute_campaign(self, campaign_id: str, command: list[str] | None = None,
                           start: int = 1, latest_winner: str | None = None) -> None:
@@ -4710,6 +4829,8 @@ class ContinuousRunController:
                     **({'model_path': camp['model_path']} if camp.get('model_path') else {}),
                     **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
                     **({'bluezone_resident': True} if camp.get('bluezone_resident') else {}),
+                    **({'submitted_by': camp['submitted_by']} if camp.get('submitted_by') else {}),
+                    **({'model_snapshot': self._snapshot_campaign(camp['model_snapshot'])} if camp.get('model_snapshot') else {}),
                     'parent_winner': parent_token,
                     'resolved_parent_winner': resolved_parent,
                 }
@@ -4835,7 +4956,20 @@ class ContinuousRunController:
             if camp is None:
                 raise KeyError(f'Unknown continuous run campaign: {campaign_id}')
             camp['stop_after_current'] = True
-            if camp['status'] == 'running':
+            if camp['status'] == 'queued':
+                try:
+                    self._queue.remove(campaign_id)
+                except ValueError:
+                    pass
+                launch = self._queued_launches.pop(campaign_id, None)
+                if launch is not None and launch[1] is not None:
+                    launch[1].__exit__(None, None, None)
+                for rem in camp['iterations']:
+                    if rem['status'] == 'pending':
+                        rem['status'] = 'skipped'
+                        rem['note'] = 'Halted cleanly via Stop After Current Run'
+                camp['status'] = 'stopped_gracefully'
+            elif camp['status'] == 'running':
                 camp['status'] = 'stopping_after_current'
             camp['updated_at'] = time.time()
             camp['updated_at_iso'] = iso_utc(camp['updated_at'])
@@ -4846,9 +4980,22 @@ class ContinuousRunController:
             return self._snapshot_campaign(camp)
 
     def wait_for_campaign(self, campaign_id: str, timeout: float = 5.0) -> dict[str, Any] | None:
-        thread = self._threads.get(campaign_id)
-        if thread is not None:
-            thread.join(timeout=timeout)
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            with self._lock:
+                thread = self._threads.get(campaign_id)
+                camp = self._campaigns.get(campaign_id)
+                if camp is None:
+                    return None
+                if thread is None and camp.get('status') != 'queued':
+                    return self._snapshot_campaign(camp)
+            if thread is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                thread.join(timeout=remaining)
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
         with self._lock:
             camp = self._campaigns.get(campaign_id)
             return self._snapshot_campaign(camp) if camp is not None else None
@@ -4859,8 +5006,12 @@ class ContinuousRunController:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            self._prune_active_locked()
             campaigns = [self._snapshot_campaign(self._campaigns[cid]) for cid in reversed(self._order) if cid in self._campaigns]
             active_id = self._active_id
+            active_ids = [cid for cid in self._order if cid in self._active_ids]
+            queued_ids = list(self._queue)
+            max_concurrent = self.max_concurrent_runs()
             managed_ids = set(self._campaigns)
         if self._wave_executor is not None:
             campaigns = [attempts.with_history(self._wave_executor.root, row, managed=True)
@@ -4881,13 +5032,35 @@ class ContinuousRunController:
                     campaigns.append(attempts.with_history(self.release_campaigns.wave_root, row))
                     managed_ids.add(row['campaign_id'])
         retained = self._factory._retained_campaigns(managed_ids) if self._factory is not None else []
-        if active_id is None:
-            active_id = next((row['campaign_id'] for row in retained
-                              if row['status'] in {'running', 'stopping_after_current'}), None)
+        if not active_ids:
+            for row in retained:
+                if row['status'] in {'running', 'stopping_after_current'}:
+                    active_ids.append(row['campaign_id'])
+        if active_id is None and active_ids:
+            active_id = active_ids[-1]
         campaigns.extend(retained)
-        campaigns.sort(key=lambda row: (row['campaign_id'] == active_id, row.get('updated_at') or 0), reverse=True)
+        active_set = set(active_ids)
+        campaigns.sort(
+            key=lambda row: (
+                row['campaign_id'] == active_id,
+                row['campaign_id'] in active_set,
+                row.get('status') == 'queued',
+                row.get('updated_at') or 0,
+            ),
+            reverse=True,
+        )
         blocker = self._wave_executor.reviewer_blocker() if self._wave_executor is not None else None
-        return {'active_campaign_id': active_id, 'campaigns': campaigns[:16], **({'blocker': blocker} if blocker else {})}
+        return {
+            'active_campaign_id': active_id,
+            'active_campaign_ids': active_ids,
+            'queued_campaign_ids': queued_ids,
+            'max_concurrent_runs': max_concurrent,
+            'campaigns': campaigns[:16],
+            **({'blocker': blocker} if blocker else {}),
+        }
+
+    def list_campaigns(self) -> dict[str, Any]:
+        return self.status()
 
 
 # ---------------------------------------------------------------------------
