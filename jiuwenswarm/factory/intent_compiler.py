@@ -1128,6 +1128,25 @@ def _reply_body(text: str) -> str:
     return body
 
 
+def _quote_unquoted_colon_scalars(yaml_text: str) -> str:
+    """Fallback YAML repair: quote plain single-line `key: value` scalars that contain `: ` (e.g. verbatim quotes)."""
+    fixed_lines: list[str] = []
+    for line in yaml_text.splitlines():
+        m = re.match(r'^(\s*(?:-\s+)?[A-Za-z0-9_.-]+:\s+)(.+)$', line)
+        if m:
+            prefix, val = m.group(1), m.group(2)
+            stripped = val.strip()
+            if (
+                stripped
+                and stripped[0] not in ('"', "'", '[', '{', '|', '>', '&', '*', '!')
+                and (': ' in stripped or stripped.endswith(':'))
+            ):
+                fixed_lines.append(f'{prefix}{json.dumps(stripped)}')
+                continue
+        fixed_lines.append(line)
+    return '\n'.join(fixed_lines)
+
+
 def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, list[str] | None, str | None]:
     """Return (decision YAML, decision mapping, type lookup, error)."""
     candidate = _reply_body(text)
@@ -1137,7 +1156,15 @@ def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, 
     try:
         parsed = yaml.safe_load(yaml_text)
     except yaml.YAMLError as exc:
-        return None, None, None, f'invalid YAML syntax: {exc}'
+        repaired = _quote_unquoted_colon_scalars(yaml_text)
+        if repaired != yaml_text:
+            try:
+                parsed = yaml.safe_load(repaired)
+                yaml_text = repaired
+            except yaml.YAMLError:
+                return None, None, None, f'invalid YAML syntax: {exc}'
+        else:
+            return None, None, None, f'invalid YAML syntax: {exc}'
     if not isinstance(parsed, dict):
         return None, None, None, 'reply is not a YAML mapping'
     if isinstance(parsed.get('inspect_types'), list) and 'schema' not in parsed:

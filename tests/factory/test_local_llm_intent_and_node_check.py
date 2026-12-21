@@ -91,3 +91,26 @@ def test_planner_configured_max_rounds_reads_env_and_clamps(monkeypatch):
     assert ai_planner.configured_max_rounds() == 1
     monkeypatch.setenv('FACTORY_PLANNER_MAX_ROUNDS', 'bad')
     assert ai_planner.configured_max_rounds() == 5
+
+
+def test_parse_decision_reply_repairs_unquoted_colon_scalars():
+    """Fallback quoting recovers `mapping values are not allowed here` on verbatim prose containing `: `."""
+    raw = """```yaml
+schema: intent.decision/1
+request_id: colon-test
+objective:
+  kind: change
+  summary: Optimize model: keep exact greedy parity
+scope:
+  parts:
+    - node_type: layer-compute
+      role: changed
+      stays:
+        forms: [""]
+        choices: [which operations are fused]
+        because_quote: Use these installed methodology capsules as relevant: profiler.cuda_op_timer, compute.kernel_variant_evolver.
+```"""
+    yaml_text, parsed, lookup, err = intent_compiler.parse_decision_reply(raw)
+    assert err is None and lookup is None and parsed is not None
+    assert parsed["objective"]["summary"] == "Optimize model: keep exact greedy parity"
+    assert "profiler.cuda_op_timer" in yaml_text
