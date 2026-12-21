@@ -12,9 +12,9 @@ export { capsuleHref, nodeHref, recordHref, runFilesHref, runHref };
 
 export type PlannerTab = 'live' | 'ablation';
 export type FactoryStage = 'intent' | 'planner' | 'scheduler';
-export type CockpitLoop = 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi' | 'cc_factory' | 'track_b' | 'settings';
+export type CockpitLoop = 'optimize' | 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi' | 'cc_factory' | 'track_b' | 'settings';
 
-const VALID_COCKPIT_LOOPS = new Set<CockpitLoop>(['overview', 'benchmark', 'factory', 'lab', 'rsi', 'cc_factory', 'track_b', 'settings']);
+const VALID_COCKPIT_LOOPS = new Set<CockpitLoop>(['optimize', 'overview', 'benchmark', 'factory', 'lab', 'rsi', 'cc_factory', 'track_b', 'settings']);
 
 export type FactoryEntry =
   | {

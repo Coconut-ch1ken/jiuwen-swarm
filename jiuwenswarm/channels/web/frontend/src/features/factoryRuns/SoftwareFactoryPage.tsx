@@ -27,7 +27,6 @@ import {
   type FactoryStage,
 } from './softwareFactoryNav';
 import { CockpitShell } from './cockpit/CockpitShell';
-import { OptimizeMyModelView } from './cockpit/OptimizeMyModelView';
 import { AblationTab } from './planner/AblationTab';
 import { PlannerPage } from './planner/PlannerPage';
 import { plannerApi, type PlanDetail, type PlanSummary } from './planner/plannerApi';
@@ -398,10 +397,9 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
 
   if (entry?.view === 'optimize') {
     return (
-      <OptimizeMyModelView
-        onOpenDevCockpit={() => {
-          window.location.hash = cockpitHref('overview');
-        }}
+      <CockpitShell
+        initialLoop="optimize"
+        renderFactoryStage={renderEmbeddedStage}
       />
     );
   }

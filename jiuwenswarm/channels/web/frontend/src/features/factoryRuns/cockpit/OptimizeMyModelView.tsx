@@ -3,13 +3,12 @@ import {
   ArrowRight,
   CheckCircle2,
   Cpu,
-  MessageSquare,
+  FolderPlus,
   Play,
   Plug,
-  Send,
+  RefreshCw,
   Settings,
   ShieldCheck,
-  Sparkles,
   Square,
   Zap,
 } from 'lucide-react';
@@ -29,8 +28,6 @@ import {
   deriveSimpleProgressState,
   extractBestSimpleResult,
   extractRecentSimpleImprovements,
-  parseOptimizeChatMessage,
-  type ClarificationChoice,
   type SimpleBudgetPresetId,
   type SimpleOptimizationPlan,
 } from './optimizeModel';
@@ -40,13 +37,7 @@ import './cockpit.css';
 
 interface OptimizeMyModelViewProps {
   onOpenDevCockpit: () => void;
-}
-
-interface ChatTurn {
-  id: string;
-  role: 'user' | 'assistant';
-  text: string;
-  choices?: ClarificationChoice[];
+  embedded?: boolean;
 }
 
 const PROGRESS_STEPS = [
@@ -62,7 +53,7 @@ const QUICK_PROMPTS = [
   'Run a deep optimization on Granite for maximum throughput',
 ];
 
-export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewProps) {
+export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: OptimizeMyModelViewProps) {
   const { snapshot, loading, error: snapshotError, refresh } = useCockpitSnapshot();
   const [catalog, setCatalog] = useState<CockpitModelCatalogPayload | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -85,22 +76,22 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
   const poolSummary = useMemo(() => activePoolSummary(modelPool), [modelPool]);
   const [modelInitialized, setModelInitialized] = useState(false);
 
-  const [chatInput, setChatInput] = useState('');
-  const [chatTurns, setChatTurns] = useState<ChatTurn[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      text: 'Tell me which model you want to speed up and how much time you have — or start right away with the recommended setup below.',
-    },
-  ]);
-
   const [submitting, setSubmitting] = useState(false);
+  const [startFromBest, setStartFromBest] = useState(true);
   const [stopping, setStopping] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [launchNotice, setLaunchNotice] = useState<string | null>(null);
   const [localCampaign, setLocalCampaign] = useState<ContinuousRunCampaign | null>(null);
   const [connectLabOpen, setConnectLabOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [rescanningModels, setRescanningModels] = useState(false);
+  const [registerOpen, setRegisterOpen] = useState(false);
+  const [regLabel, setRegLabel] = useState('');
+  const [regLocalPath, setRegLocalPath] = useState('');
+  const [regHfRepo, setRegHfRepo] = useState('');
+  const [regQuant, setRegQuant] = useState('');
+  const [regSubmitting, setRegSubmitting] = useState(false);
+  const [regMessage, setRegMessage] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -164,35 +155,6 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
     [snapshot, plan.targetProfile],
   );
 
-  const handleChatSend = (overrideText?: string) => {
-    const text = (overrideText ?? chatInput).trim();
-    if (!text) return;
-    const parsed = parseOptimizeChatMessage(text, catalog?.models ?? [], plan);
-    setPlan(parsed.plan);
-    setChatTurns((prev) => [
-      ...prev,
-      { id: `u-${Date.now()}`, role: 'user', text },
-      {
-        id: `a-${Date.now() + 1}`,
-        role: 'assistant',
-        text: parsed.assistantReply,
-        choices: parsed.needsClarification ? parsed.clarificationChoices : undefined,
-      },
-    ]);
-    if (!overrideText) setChatInput('');
-    setLaunchError(null);
-  };
-
-  const handlePickClarification = (choice: ClarificationChoice) => {
-    setPlan((prev) => ({ ...prev, ...choice.patch }));
-    setChatTurns((prev) => [
-      ...prev,
-      { id: `u-c-${Date.now()}`, role: 'user', text: choice.label },
-      { id: `a-c-${Date.now() + 1}`, role: 'assistant', text: choice.replySummary },
-    ]);
-    setLaunchError(null);
-  };
-
   const handleChangeTarget = (nextTarget: HardwareProfileId) => {
     const nextDefault = defaultSimplePlan(catalog?.models ?? [], nextTarget);
     setPlan((prev) => ({
@@ -235,6 +197,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
         deliveries_per_run: budget.deliveriesPerRun,
         dimension_shape: budget.dimensionShape,
         carry_over_best: true,
+        initial_parent_winner: startFromBest ? 'latest' : null,
         model_id: plan.modelId,
       });
       if (res.ok && res.campaign) {
@@ -281,19 +244,131 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
 
   const labOnline = snapshot?.loops.lab.status === 'live';
 
+  const hardwareOptions = useMemo(() => {
+    const serverTargets = catalog?.targets ?? [];
+    if (serverTargets.length === 0) return SIMPLE_HARDWARE_OPTIONS;
+    return serverTargets.map((t) => ({
+      id: t.target_profile as HardwareProfileId,
+      label: t.label || t.target_profile,
+      shortLabel: t.short_name || t.label || t.target_profile,
+    }));
+  }, [catalog]);
+
+  const activeTargetLabel = useMemo(
+    () => hardwareOptions.find((h) => h.id === plan.targetProfile)?.shortLabel ?? plan.targetProfile,
+    [hardwareOptions, plan.targetProfile],
+  );
+
+  const dynamicQuickPrompts = useMemo(() => {
+    if (compatibleModels.length === 0) return QUICK_PROMPTS;
+    const first = compatibleModels[0];
+    const second = compatibleModels[1] ?? first;
+    return [
+      `Speed up ${first.label} on ${activeTargetLabel} without losing accuracy, I have 15 minutes`,
+      `Optimize ${second.label} on ${activeTargetLabel} with exact accuracy (45 minutes)`,
+      `Run a deep optimization on ${first.label} for maximum throughput`,
+    ];
+  }, [compatibleModels, activeTargetLabel]);
+
+  const selectedModelEntry = useMemo(
+    () => compatibleModels.find((m) => m.model_id === plan.modelId) ?? null,
+    [compatibleModels, plan.modelId],
+  );
+
+  const handleRescanModels = async () => {
+    setRescanningModels(true);
+    try {
+      const data = await cockpitApi.getModels();
+      setCatalog(data);
+      setCatalogError(null);
+      showToast(`Catalog refreshed · ${(data.models ?? []).length} model(s) registered on server`);
+    } catch {
+      setCatalogError('Unable to refresh model catalog from server.');
+    } finally {
+      setRescanningModels(false);
+    }
+  };
+
+  const handleRegisterModel = async () => {
+    const localPath = regLocalPath.trim();
+    const hfRepo = regHfRepo.trim();
+    if (!localPath && !hfRepo) {
+      setRegMessage('Enter either a server weight path (e.g. /home/tcpuser01/models/...) or a Hugging Face repo ID.');
+      return;
+    }
+    setRegSubmitting(true);
+    setRegMessage(null);
+    try {
+      const res = await cockpitApi.registerModel({
+        ...(localPath ? { local_path: localPath } : {}),
+        ...(hfRepo ? { hf_repo: hfRepo } : {}),
+        ...(regLabel.trim() ? { label: regLabel.trim() } : {}),
+        ...(regQuant.trim() ? { quant: regQuant.trim() } : {}),
+        compatible_targets: [plan.targetProfile],
+      });
+      if (!res.ok) {
+        setRegMessage(res.detail || `Registration failed (HTTP ${res.status})`);
+        return;
+      }
+      if (res.catalog) {
+        setCatalog(res.catalog);
+      } else {
+        const refreshed = await cockpitApi.getModels();
+        setCatalog(refreshed);
+      }
+      const newId = res.entry?.model_id;
+      const newLabel = res.entry?.label;
+      if (newId) {
+        setPlan((prev) => ({
+          ...prev,
+          modelId: newId,
+          modelLabel: newLabel || newId,
+        }));
+      }
+      setRegLabel('');
+      setRegLocalPath('');
+      setRegHfRepo('');
+      setRegQuant('');
+      setRegMessage(null);
+      setRegisterOpen(false);
+      showToast(`Registered ${newLabel || newId || 'model'} in server catalog`);
+    } catch (err) {
+      setRegMessage(err instanceof Error ? err.message : 'Failed to register model');
+    } finally {
+      setRegSubmitting(false);
+    }
+  };
+
+  const serverWeightsHint =
+    plan.targetProfile === 'spark-gb10'
+      ? '/home/user2/models/<model-name>/<weights>.gguf'
+      : '/home/tcpuser01/models/<model-name>/<weights>.gguf';
+
   return (
     <div
-      className="sf-cockpit"
+      className={embedded ? undefined : 'sf-cockpit'}
       data-testid="optimize-my-model-view"
-      style={{
-        minHeight: '100vh',
-        background: '#f8fafc',
-        color: '#0f172a',
-        display: 'flex',
-        flexDirection: 'column',
-      }}
+      style={
+        embedded
+          ? {
+              width: '100%',
+              color: '#0f172a',
+              display: 'flex',
+              flexDirection: 'column',
+            }
+          : {
+              minHeight: '100vh',
+              height: '100%',
+              background: '#f8fafc',
+              color: '#0f172a',
+              display: 'flex',
+              flexDirection: 'column',
+              overflowY: 'auto',
+            }
+      }
     >
-      {/* Clean User-First Header */}
+      {/* Clean User-First Header (hidden when embedded inside unified CockpitShell) */}
+      {!embedded && (
       <header
         style={{
           background: '#0f172a',
@@ -424,6 +499,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
           </button>
         </div>
       </header>
+      )}
 
       {(catalogError || snapshotError) && (
         <div
@@ -484,147 +560,30 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
           width: '100%',
           maxWidth: 1080,
           margin: '0 auto',
-          padding: '22px 20px 40px',
+          padding: embedded ? '8px 4px 40px' : '22px 20px 40px',
           display: 'flex',
           flexDirection: 'column',
           gap: 18,
           boxSizing: 'border-box',
+          ...(embedded ? {} : { flex: '1 1 auto', minHeight: 0, overflowY: 'auto' as const }),
         }}
       >
-        {/* STEP 1: Conversational Intent Intake + Inline Optimization Card */}
+        {/* STEP 1: Direct Optimization Setup */}
         <section
           className="ck-card"
           data-testid="optimize-step-1"
-          style={{ padding: 20, borderTop: '3px solid #2563eb', display: 'flex', flexDirection: 'column', gap: 14 }}
+          style={{ padding: 18, borderTop: '3px solid #2563eb', display: 'flex', flexDirection: 'column', gap: 12 }}
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span className="ck-pill ck-pill-l1" style={{ fontWeight: 800 }}>STEP 1</span>
               <h1 style={{ margin: 0, fontSize: 16, fontWeight: 800, color: '#0f172a' }}>
-                Describe Your Goal &amp; Pick Model
+                Pick Model &amp; Describe Your Goal
               </h1>
             </div>
             <span style={{ fontSize: 11.5, color: '#64748b' }}>
-              Chat naturally or adjust the card directly — exact accuracy is preserved automatically.
+              Starts from the pinned engine baseline (llama.cpp) or carries over the best certified winner · exact parity guarded.
             </span>
-          </div>
-
-          {/* Chat-Driven Intent Compiler Thread */}
-          <div
-            data-testid="optimize-chat-thread"
-            style={{
-              background: '#f8fafc',
-              border: '1px solid #e2e8f0',
-              borderRadius: 10,
-              padding: 12,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-              maxHeight: 220,
-              overflowY: 'auto',
-            }}
-          >
-            {chatTurns.map((turn) => (
-              <div
-                key={turn.id}
-                style={{
-                  alignSelf: turn.role === 'user' ? 'flex-end' : 'flex-start',
-                  maxWidth: '88%',
-                  background: turn.role === 'user' ? '#2563eb' : '#ffffff',
-                  color: turn.role === 'user' ? '#ffffff' : '#0f172a',
-                  border: turn.role === 'user' ? 'none' : '1px solid #e2e8f0',
-                  borderRadius: 10,
-                  padding: '8px 12px',
-                  fontSize: 12.2,
-                  lineHeight: 1.45,
-                }}
-              >
-                {turn.role === 'assistant' && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 10.5, fontWeight: 700, color: '#2563eb', marginBottom: 3 }}>
-                    <Sparkles size={11} aria-hidden />
-                    <span>Intent Assistant</span>
-                  </div>
-                )}
-                <div>{turn.text}</div>
-                {turn.choices && turn.choices.length > 0 && (
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }} data-testid="optimize-clarification-choices">
-                    {turn.choices.map((choice) => (
-                      <button
-                        key={choice.label}
-                        type="button"
-                        onClick={() => handlePickClarification(choice)}
-                        className="ck-btn ck-btn-l1"
-                        style={{ padding: '4px 10px', fontSize: 11 }}
-                      >
-                        {choice.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-
-          {/* Chat Composer + Quick Prompts */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input
-                type="text"
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleChatSend();
-                  }
-                }}
-                placeholder="e.g. Speed up Granite on Bluezone without losing accuracy, I have 15 minutes"
-                data-testid="optimize-chat-input"
-                style={{
-                  flex: 1,
-                  padding: '9px 12px',
-                  borderRadius: 8,
-                  border: '1px solid #cbd5e1',
-                  fontSize: 12.5,
-                  color: '#0f172a',
-                  background: '#fff',
-                }}
-              />
-              <button
-                type="button"
-                className="ck-btn ck-btn-ghost"
-                onClick={() => handleChatSend()}
-                data-testid="optimize-chat-send-btn"
-                style={{ padding: '8px 14px', fontSize: 12, whiteSpace: 'nowrap' }}
-              >
-                <Send size={12} aria-hidden />
-                <span>Update Plan</span>
-              </button>
-            </div>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-              <span style={{ fontSize: 11, color: '#64748b', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <MessageSquare size={11} aria-hidden />
-                <span>Try:</span>
-              </span>
-              {QUICK_PROMPTS.map((q) => (
-                <button
-                  key={q}
-                  type="button"
-                  onClick={() => handleChatSend(q)}
-                  style={{
-                    border: '1px solid #e2e8f0',
-                    background: '#fff',
-                    color: '#334155',
-                    borderRadius: 999,
-                    padding: '3px 10px',
-                    fontSize: 11,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {q}
-                </button>
-              ))}
-            </div>
           </div>
 
           {/* Inline Human-Readable Optimization Card */}
@@ -685,13 +644,138 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
                     color: '#0f172a',
                   }}
                 >
-                  {SIMPLE_HARDWARE_OPTIONS.map((hw) => (
+                  {hardwareOptions.map((hw) => (
                     <option key={hw.id} value={hw.id}>
                       {hw.label}
                     </option>
                   ))}
                 </select>
               </label>
+            </div>
+
+            {/* Registered Models Status & Intuitive Add/Register Server Model Bar */}
+            <div
+              data-testid="optimize-model-registration-bar"
+              style={{
+                background: '#f8fafc',
+                border: '1px solid #e2e8f0',
+                borderRadius: 8,
+                padding: '10px 12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <div style={{ fontSize: 11.5, color: '#334155', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span>
+                    <strong>{(catalog?.models ?? []).length}</strong> model(s) registered on server
+                  </span>
+                  {selectedModelEntry && (
+                    <span className="ck-mono" style={{ color: '#059669', fontSize: 11 }}>
+                      · {selectedModelEntry.packs?.length ?? 0} pack(s)
+                      {selectedModelEntry.vram_gb ? ` · ~${selectedModelEntry.vram_gb} GB` : ''}
+                    </span>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => void handleRescanModels()}
+                    disabled={rescanningModels}
+                    data-testid="optimize-rescan-models-btn"
+                    className="ck-btn ck-btn-ghost"
+                    style={{ padding: '4px 9px', fontSize: 11 }}
+                  >
+                    <RefreshCw size={11} aria-hidden />
+                    <span>{rescanningModels ? 'Scanning…' : 'Rescan Server'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRegisterOpen((v) => !v);
+                      setRegMessage(null);
+                    }}
+                    data-testid="optimize-add-model-btn"
+                    className="ck-btn ck-btn-ghost"
+                    style={{ padding: '4px 9px', fontSize: 11 }}
+                  >
+                    <FolderPlus size={11} aria-hidden />
+                    <span>{registerOpen ? 'Close' : 'Add / Register Model'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {registerOpen && (
+                <div
+                  data-testid="optimize-register-model-panel"
+                  style={{
+                    borderTop: '1px solid #e2e8f0',
+                    paddingTop: 10,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    fontSize: 11.5,
+                  }}
+                >
+                  <div style={{ color: '#475569', lineHeight: 1.45 }}>
+                    <strong>How to add a new model:</strong> Place the downloaded GGUF weights on the server under{' '}
+                    <code className="ck-mono" style={{ background: '#e2e8f0', padding: '1px 5px', borderRadius: 4 }}>
+                      {serverWeightsHint}
+                    </code>
+                    , then enter that server path below (or enter a Hugging Face repo ID to register a download request).
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
+                    <input
+                      type="text"
+                      value={regLabel}
+                      onChange={(e) => setRegLabel(e.target.value)}
+                      placeholder="Display name (e.g. Qwen3-Coder-30B)"
+                      style={{ padding: '7px 9px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
+                    />
+                    <input
+                      type="text"
+                      value={regLocalPath}
+                      onChange={(e) => setRegLocalPath(e.target.value)}
+                      placeholder={`Server path (e.g. ${serverWeightsHint})`}
+                      data-testid="optimize-register-local-path"
+                      style={{ padding: '7px 9px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
+                    />
+                    <input
+                      type="text"
+                      value={regHfRepo}
+                      onChange={(e) => setRegHfRepo(e.target.value)}
+                      placeholder="Or HF repo ID (e.g. org/model-GGUF)"
+                      data-testid="optimize-register-hf-repo"
+                      style={{ padding: '7px 9px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
+                    />
+                    <input
+                      type="text"
+                      value={regQuant}
+                      onChange={(e) => setRegQuant(e.target.value)}
+                      placeholder="Quant (optional, e.g. Q4_K_M)"
+                      style={{ padding: '7px 9px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
+                    />
+                  </div>
+                  {regMessage && (
+                    <div role="alert" style={{ color: '#b91c1c', fontSize: 11.5, fontWeight: 600 }}>
+                      {regMessage}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                    <button
+                      type="button"
+                      disabled={regSubmitting}
+                      onClick={() => void handleRegisterModel()}
+                      data-testid="optimize-register-submit-btn"
+                      className="ck-btn ck-btn-l1"
+                      style={{ padding: '5px 12px', fontSize: 11.5 }}
+                    >
+                      {regSubmitting ? 'Registering…' : 'Register Model'}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, fontWeight: 700, color: '#0f172a' }}>
@@ -712,6 +796,27 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
                 }}
               />
             </label>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span style={{ fontSize: 11, color: '#64748b' }}>Quick fill:</span>
+              {dynamicQuickPrompts.map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => setPlan((prev) => ({ ...prev, goal: q }))}
+                  style={{
+                    border: '1px solid #e2e8f0',
+                    background: '#f8fafc',
+                    color: '#334155',
+                    borderRadius: 999,
+                    padding: '3px 10px',
+                    fontSize: 11,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -744,6 +849,46 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
                   <ShieldCheck size={11} aria-hidden style={{ marginRight: 3 }} />
                   Exact Accuracy Guard
                 </span>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 11.5, fontWeight: 700, color: '#475569' }}>Starting Point:</span>
+                <button
+                  type="button"
+                  onClick={() => setStartFromBest(true)}
+                  data-testid="optimize-start-best"
+                  title="Build on top of the best previously certified winner for this hardware/model (falls back to stock llama.cpp if none exists)"
+                  style={{
+                    padding: '5px 11px',
+                    borderRadius: 999,
+                    border: `1px solid ${startFromBest ? '#059669' : '#cbd5e1'}`,
+                    background: startFromBest ? '#ecfdf5' : '#fff',
+                    color: startFromBest ? '#047857' : '#475569',
+                    fontSize: 11.5,
+                    fontWeight: startFromBest ? 700 : 500,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Continue from Best Winner
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStartFromBest(false)}
+                  data-testid="optimize-start-stock"
+                  title="Start fresh from the pinned stock llama.cpp baseline"
+                  style={{
+                    padding: '5px 11px',
+                    borderRadius: 999,
+                    border: `1px solid ${!startFromBest ? '#2563eb' : '#cbd5e1'}`,
+                    background: !startFromBest ? '#eff6ff' : '#fff',
+                    color: !startFromBest ? '#1d4ed8' : '#475569',
+                    fontSize: 11.5,
+                    fontWeight: !startFromBest ? 700 : 500,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Fresh Stock llama.cpp
+                </button>
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
