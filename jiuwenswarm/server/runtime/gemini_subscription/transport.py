@@ -27,7 +27,16 @@ import tempfile
 from urllib.parse import urlsplit
 
 
-DEFAULT_GEMINI_MODELS: tuple[str, ...] = ('gemini-2.5-pro', 'gemini-2.5-flash')
+DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
+    'gemini-3.1-pro-preview',
+    'gemini-3-pro-preview',
+    'gemini-3.8-flash',
+    'gemini-3.5-flash',
+    'gemini-3-flash-preview',
+    'auto-gemini-3',
+    'gemini-2.5-pro',
+    'gemini-2.5-flash',
+)
 GEMINI_AUTH_HOSTS: frozenset[str] = frozenset({'accounts.google.com', 'oauth2.googleapis.com'})
 
 _EXCLUDED_BUILTIN_TOOLS: tuple[str, ...] = (
@@ -82,6 +91,7 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset({
 })
 
 _URL_RE = re.compile(r'https://[^\s"\'<>)\]]+')
+_ANSI_RE = re.compile(r'\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07')
 
 
 class GeminiCliError(RuntimeError):
@@ -104,8 +114,9 @@ def safe_gemini_auth_url(url: object) -> str | None:
 
 
 def extract_safe_auth_url(text: str) -> str | None:
-    """Scan CLI output for an official Google OAuth authorization URL."""
-    for match in _URL_RE.findall(text or ''):
+    """Scan CLI output (including PTY streams with ANSI escapes) for a Google OAuth URL."""
+    cleaned_text = _ANSI_RE.sub('', text or '')
+    for match in _URL_RE.findall(cleaned_text):
         cleaned = match.rstrip('.,;:')
         url = safe_gemini_auth_url(cleaned)
         if url:
@@ -142,7 +153,7 @@ def find_gemini_binary(explicit: str | None = None) -> str | None:
     return None
 
 
-def write_text_only_settings(gemini_home: Path) -> Path:
+def write_text_only_settings(gemini_home: Path, *, auth_type: str = 'oauth-personal') -> Path:
     """Write a locked-down ``.gemini/settings.json`` disabling all native tools & MCP."""
     cfg_dir = gemini_home / '.gemini'
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -151,6 +162,11 @@ def write_text_only_settings(gemini_home: Path) -> Path:
         'coreTools': [],
         'excludeTools': list(_EXCLUDED_BUILTIN_TOOLS),
         'mcpServers': {},
+        'security': {
+            'auth': {
+                'selectedType': auth_type,
+            },
+        },
         'tools': {
             'sandbox': False,
             'autoAccept': False,
@@ -159,6 +175,7 @@ def write_text_only_settings(gemini_home: Path) -> Path:
         },
         'general': {
             'disableAutoUpdate': True,
+            'previewFeatures': True,
         },
         'privacy': {
             'usageStatisticsEnabled': False,
@@ -180,6 +197,7 @@ def child_environment(
     api_key: str | None = None,
     system_md_path: Path | None = None,
     no_browser: bool = True,
+    interactive_login: bool = False,
     source=None,
 ) -> dict[str, str]:
     """Build a minimal, credential-isolated environment for a Gemini CLI child process."""
@@ -189,9 +207,10 @@ def child_environment(
     env['HOME'] = resolved_home
     env['USERPROFILE'] = resolved_home
     env['GEMINI_CLI_HOME'] = resolved_home
+    env['GEMINI_FORCE_FILE_STORAGE'] = 'true'
     env['XDG_CONFIG_HOME'] = str((gemini_home / '.config').resolve())
     env['NO_COLOR'] = '1'
-    env['TERM'] = 'dumb'
+    env['TERM'] = 'xterm-256color' if interactive_login else 'dumb'
     env['NODE_OPTIONS'] = ''
     if no_browser:
         env['NO_BROWSER'] = 'true'
@@ -382,9 +401,9 @@ class GeminiCliTransport:
             ver = None
         return {'installed': True, 'binary_path': binary, 'version': ver}
 
-    def ensure_settings(self) -> Path:
+    def ensure_settings(self, *, auth_type: str = 'oauth-personal') -> Path:
         self.gemini_home.mkdir(parents=True, exist_ok=True)
-        return write_text_only_settings(self.gemini_home)
+        return write_text_only_settings(self.gemini_home, auth_type=auth_type)
 
     async def invoke_text(
         self,
@@ -398,7 +417,7 @@ class GeminiCliTransport:
         binary = self.binary_path()
         if not binary:
             raise GeminiCliError('CLI_NOT_INSTALLED', diagnostic_class='cli_not_installed')
-        self.ensure_settings()
+        self.ensure_settings(auth_type='gemini-api-key' if api_key else 'oauth-personal')
 
         run_dir = Path(tempfile.mkdtemp(prefix='jiuwen-gemini-turn-'))
         system_file: Path | None = None

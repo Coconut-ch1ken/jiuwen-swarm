@@ -5,11 +5,21 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 import uuid
+
+try:
+    import fcntl
+    import pty
+    import termios
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+    pty = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
 
 from .transport import (
     DEFAULT_GEMINI_MODELS,
@@ -53,7 +63,7 @@ def _read_oauth_hint(oauth_path: Path) -> str | None:
     except (OSError, ValueError):
         return 'Google OAuth'
     if isinstance(data, dict):
-        for field in ('email', 'account', 'user_email'):
+        for field in ('active', 'email', 'account', 'user_email'):
             val = data.get(field)
             if isinstance(val, str) and '@' in val:
                 local, _, domain = val.partition('@')
@@ -76,6 +86,7 @@ class GeminiSubscriptionService:
         self.login_url: str | None = None
         self.login_error: str | None = None
         self._login_process: subprocess.Popen[bytes] | None = None
+        self._login_pty_fd: int | None = None
         self.quota_status: str = 'unknown'
         self.last_error: str | None = None
         self._login_lock = threading.Lock()
@@ -126,6 +137,10 @@ class GeminiSubscriptionService:
         for candidate in self._oauth_paths():
             hint = _read_oauth_hint(candidate)
             if hint:
+                if hint == 'Google OAuth':
+                    acct_hint = _read_oauth_hint(candidate.parent / 'google_accounts.json')
+                    if acct_hint and '@' in acct_hint:
+                        hint = acct_hint
                 return {
                     'auth_mode': 'oauth',
                     'auth_source': 'profile_oauth' if str(candidate).startswith(str(self.gemini_home)) else 'host_oauth',
@@ -229,23 +244,66 @@ class GeminiSubscriptionService:
                 raise GeminiCliError('CLI_NOT_INSTALLED', diagnostic_class='cli_not_installed')
 
             self._terminate_login_process_sync()
-            self.transport.ensure_settings()
+            self.transport.ensure_settings(auth_type='oauth-personal')
             attempt_id = f'gemini-login-{uuid.uuid4().hex[:12]}'
             self.login_id = attempt_id
             self.login_url = None
             self.login_error = None
 
-            env = child_environment(self.gemini_home, api_key=None, no_browser=True)
+            env = child_environment(
+                self.gemini_home,
+                api_key=None,
+                no_browser=True,
+                interactive_login=True,
+            )
+            master_fd: int | None = None
+            slave_fd: int | None = None
             try:
-                proc = subprocess.Popen(
-                    [binary],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    cwd=str(self.gemini_home),
-                    env=env,
-                )
+                if pty is not None:
+                    master_fd, slave_fd = pty.openpty()
+                    if fcntl is not None and termios is not None:
+                        try:
+                            # Wide terminal prevents the OAuth URL from line-wrapping.
+                            fcntl.ioctl(
+                                slave_fd,
+                                termios.TIOCSWINSZ,
+                                struct.pack('HHHH', 40, 512, 0, 0),
+                            )
+                        except OSError:
+                            pass
+                    proc = subprocess.Popen(
+                        [binary],
+                        stdin=slave_fd,
+                        stdout=slave_fd,
+                        stderr=slave_fd,
+                        cwd=str(self.gemini_home),
+                        env=env,
+                        close_fds=True,
+                    )
+                    os.close(slave_fd)
+                    slave_fd = None
+                    self._login_pty_fd = master_fd
+                else:
+                    proc = subprocess.Popen(
+                        [binary],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        cwd=str(self.gemini_home),
+                        env=env,
+                    )
             except OSError as exc:
+                if slave_fd is not None:
+                    try:
+                        os.close(slave_fd)
+                    except OSError:
+                        pass
+                if master_fd is not None:
+                    try:
+                        os.close(master_fd)
+                    except OSError:
+                        pass
+                self._login_pty_fd = None
                 self.login_id = None
                 self.login_error = 'CLI_NOT_INSTALLED'
                 raise GeminiCliError('CLI_NOT_INSTALLED', diagnostic_class='cli_not_installed') from exc
@@ -254,35 +312,37 @@ class GeminiSubscriptionService:
             captured: list[str] = []
             found = threading.Event()
 
-            def _drain(stream) -> None:
-                if stream is None:
-                    return
-                fd = stream.fileno()
+            def _drain_fd(fd: int) -> None:
                 try:
                     while True:
                         chunk = os.read(fd, 4096)
                         if not chunk:
                             break
-                        captured.append(chunk.decode('utf-8', errors='replace'))
-                        url = extract_safe_auth_url(''.join(captured[-8:]))
-                        if url:
-                            self.login_url = url
-                            found.set()
-                            break
+                        if not found.is_set():
+                            captured.append(chunk.decode('utf-8', errors='replace'))
+                            url = extract_safe_auth_url(''.join(captured[-16:]))
+                            if url:
+                                self.login_url = url
+                                found.set()
                 except OSError:
                     pass
 
-            for stream in (proc.stdout, proc.stderr):
-                t = threading.Thread(target=_drain, args=(stream,), daemon=True)
+            if master_fd is not None:
+                t = threading.Thread(target=_drain_fd, args=(master_fd,), daemon=True)
                 t.start()
+            else:
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        t = threading.Thread(target=_drain_fd, args=(stream.fileno(),), daemon=True)
+                        t.start()
 
-            deadline = time.monotonic() + 8.0
+            deadline = time.monotonic() + 12.0
             while time.monotonic() < deadline and not found.is_set() and proc.poll() is None:
                 found.wait(timeout=0.1)
 
-            if self.login_url is None and proc.poll() is not None:
+            if self.login_url is None:
+                self._terminate_login_process_sync()
                 self.login_id = None
-                self._login_process = None
                 self.login_error = 'OAUTH_URL_NOT_AVAILABLE'
 
             return attempt_id, self.login_url
@@ -312,22 +372,38 @@ class GeminiSubscriptionService:
                 code = extracted
 
             proc = self._login_process
-            if proc is None or proc.poll() is not None or proc.stdin is None:
+            pty_fd = self._login_pty_fd
+            if proc is None or proc.poll() is not None or (pty_fd is None and proc.stdin is None):
                 raise GeminiCliError('NO_ACTIVE_LOGIN', diagnostic_class='no_active_login')
 
             try:
-                proc.stdin.write((code + '\n').encode('utf-8'))
-                proc.stdin.flush()
-                proc.wait(timeout=12.0)
-            except (OSError, subprocess.TimeoutExpired):
-                self._terminate_login_process_sync()
+                if pty_fd is not None:
+                    os.write(pty_fd, (code + '\r').encode('utf-8'))
+                elif proc.stdin is not None:
+                    proc.stdin.write((code + '\n').encode('utf-8'))
+                    proc.stdin.flush()
+
+                # Interactive Gemini CLI enters its REPL after OAuth succeeds rather than exiting,
+                # so stop waiting as soon as credentials land on disk or the process exits.
+                wait_deadline = time.monotonic() + 15.0
+                while time.monotonic() < wait_deadline:
+                    if self._detect_auth()['logged_in']:
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.15)
+            except OSError:
+                pass
             finally:
+                self._terminate_login_process_sync()
                 self.login_id = None
                 self.login_url = None
-                self._login_process = None
 
-            self.login_error = None
-            self.last_error = None
+            if self._detect_auth()['logged_in']:
+                self.login_error = None
+                self.last_error = None
+            else:
+                self.login_error = 'AUTH_REQUIRED'
 
     async def complete_login(self, code_or_url: str, login_attempt_id: str | None = None) -> dict[str, object]:
         """Feed a pasted Google OAuth authorization code (or callback URL) to the pending login CLI."""
@@ -381,6 +457,13 @@ class GeminiSubscriptionService:
             except Exception:
                 pass
         self._login_process = None
+        pty_fd = self._login_pty_fd
+        self._login_pty_fd = None
+        if pty_fd is not None:
+            try:
+                os.close(pty_fd)
+            except OSError:
+                pass
 
     async def invoke_governed(
         self,

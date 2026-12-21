@@ -446,4 +446,63 @@ def test_studio_deploy_artifacts_include_gemini_cli_and_model_pool():
     assert '#factory/cockpit?loop=settings' in readme_txt
 
 
+def test_gemini_default_models_include_gemini_3_series_and_pty_oauth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Gemini 3.1/3/3.8 models are exposed by default and OAuth login runs in a real PTY."""
+    from jiuwenswarm.server.runtime.gemini_subscription import DEFAULT_GEMINI_MODELS
+    from jiuwenswarm.server.runtime.model_pool import infer_provider_for_model
+
+    monkeypatch.delenv('GEMINI_API_KEY', raising=False)
+    monkeypatch.delenv('GOOGLE_GENAI_USE_VERTEXAI', raising=False)
+    monkeypatch.delenv('FACTORY_GEMINI_MODELS', raising=False)
+
+    assert DEFAULT_GEMINI_MODELS[0] == 'gemini-3.1-pro-preview'
+    for expected in ('gemini-3-pro-preview', 'gemini-3.8-flash', 'gemini-3.5-flash', 'auto-gemini-3', 'gemini-2.5-pro'):
+        assert expected in DEFAULT_GEMINI_MODELS
+    assert infer_provider_for_model('gemini-3.1-pro-preview') == 'gemini'
+    assert infer_provider_for_model('auto-gemini-3') == 'gemini'
+
+    # Mimics real @google/gemini-cli 0.74.1: fails with rc=41 if not a TTY, emits ANSI-wrapped
+    # Google OAuth URL, writes oauth_creds.json + google_accounts.json on code input, and stays alive.
+    fake_cli = _make_fake_gemini_cli(
+        tmp_path,
+        """
+import json, os, pathlib, sys, time
+if '--version' in sys.argv:
+    print('0.74.1-pty-test')
+    raise SystemExit(0)
+if not sys.stdin.isatty():
+    sys.stderr.write('Manual authorization is required but the current session is non-interactive.\\n')
+    raise SystemExit(41)
+assert os.environ.get('GEMINI_FORCE_FILE_STORAGE') == 'true'
+cfg = pathlib.Path(os.environ['GEMINI_CLI_HOME']) / '.gemini'
+settings = json.loads((cfg / 'settings.json').read_text(encoding='utf-8'))
+assert settings['security']['auth']['selectedType'] == 'oauth-personal'
+assert settings['general']['previewFeatures'] is True
+sys.stdout.write('\\x1b[36mPlease visit: https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=pty123\\x1b[0m\\n')
+sys.stdout.write('Enter the authorization code: ')
+sys.stdout.flush()
+code = sys.stdin.readline().strip()
+assert code == '4/0ATX_REAL_CODE'
+(cfg / 'oauth_creds.json').write_text(json.dumps({'refresh_token': 'rt-live'}), encoding='utf-8')
+(cfg / 'google_accounts.json').write_text(json.dumps({'active': 'xiaoyang@example.com'}), encoding='utf-8')
+# Stay alive like the real Gemini CLI interactive REPL after login succeeds.
+time.sleep(30)
+""",
+    )
+    root = tmp_path / 'gemini-pty-profile'
+    svc = GeminiSubscriptionService(root, transport=GeminiCliTransport(root / 'gemini-home', binary=str(fake_cli)))
+
+    started = asyncio.run(svc.login())
+    assert started['state'] == 'signing_in'
+    assert started['auth_url'] == 'https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=pty123'
+    assert started['login_attempt_id']
+
+    done = asyncio.run(svc.complete_login('4/0ATX_REAL_CODE', started['login_attempt_id']))
+    assert done['state'] == 'ready'
+    assert done['logged_in'] is True
+    assert done['auth_mode'] == 'oauth'
+    assert done['account_hint'] == 'xi***@example.com'
+
+
+
 
