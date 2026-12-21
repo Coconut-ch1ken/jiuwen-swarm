@@ -248,18 +248,20 @@ def test_chunk1_propose_rejects_invalid_or_missing_ccs_cleanly(
     monkeypatch.setenv('FACTORY_AGENT_ROLE', 'scheduler')
     monkeypatch.setenv('FACTORY_SCHEDULER_TURN', turn['token'])
 
-    with pytest.raises(ValueError):
-        dispatch(
-            store.scoped(task_id),
-            task_id,
-            'scheduler.propose',
-            {'inputs': {
-                'node_id': 'integrate',
-                'final': proposal,
-                'rationale': f'Invalid ccs payload ({bad_case}) for {model_name}.',
-            }},
-        )
+    resp = dispatch(
+        store.scoped(task_id),
+        task_id,
+        'scheduler.propose',
+        {'inputs': {
+            'node_id': 'integrate',
+            'final': proposal,
+            'rationale': f'Invalid ccs payload ({bad_case}) for {model_name}.',
+        }},
+    )
 
+    result = resp['result']
+    assert result['admitted'] is False, f'Expected refusal for {bad_case}, got {result}'
+    assert result.get('problems'), f'Expected non-empty refusal problems for {bad_case}'
     assert scheduler.recorded_finals(store, task_id) == []
 
 
