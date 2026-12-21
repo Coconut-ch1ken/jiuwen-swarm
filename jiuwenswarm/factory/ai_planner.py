@@ -1986,8 +1986,8 @@ def _classify_api_error(exc: BaseException) -> tuple[str, int | None, bool]:
             if re.search(r'\b4[0-9]{2}\b', message):
                 return source_type, None, False
             transient |= bool(_TRANSIENT_MESSAGE.search(message))
-        if cls_name == 'CodexError':
-            transient |= str(getattr(cur, 'code', None) or cur).strip() in {'RUNTIME_TIMEOUT', 'RUNTIME_DISCONNECTED'}
+        if cls_name in {'CodexError', 'GeminiCliError'}:
+            transient |= str(getattr(cur, 'code', None) or cur).strip() in {'RUNTIME_TIMEOUT', 'RUNTIME_DISCONNECTED', 'TRANSPORT_ERROR'}
         transient |= flag is True or isinstance(cur, (TimeoutError, ConnectionError)) or cls_name in _TRANSIENT_API_ERROR_NAMES
         cur = cur.__cause__
     return source_type, None, transient
