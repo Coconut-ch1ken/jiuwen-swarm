@@ -252,6 +252,28 @@ class FactoryCockpitService:
     async def model_providers_save_routing(self, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             routing = self._get_model_pool().save_routing(payload)
+            default_model = str(routing.get('default_model') or '').strip()
+            role_models = routing.get('role_models') if isinstance(routing.get('role_models'), dict) else {}
+            if default_model:
+                for env_key in (
+                    'FACTORY_AGENT_MODEL',
+                    'FACTORY_ACTOR_MODEL',
+                    'FACTORY_INTENT_MODEL',
+                    'FACTORY_PLANNER_MODEL',
+                    'FACTORY_SCHEDULER_MODEL',
+                    'FACTORY_REVIEW_MODEL',
+                ):
+                    os.environ[env_key] = default_model
+            for role_key, env_key in (
+                ('intent', 'FACTORY_INTENT_MODEL'),
+                ('planner', 'FACTORY_PLANNER_MODEL'),
+                ('scheduler', 'FACTORY_SCHEDULER_MODEL'),
+                ('actor', 'FACTORY_ACTOR_MODEL'),
+                ('reviewer', 'FACTORY_REVIEW_MODEL'),
+            ):
+                val = str(role_models.get(role_key) or '').strip()
+                if val:
+                    os.environ[env_key] = val
             snap = await self._get_model_pool().snapshot()
             return self._sanitize_provider_payload({'ok': True, 'routing': routing, 'snapshot': snap})
         except ValueError as exc:

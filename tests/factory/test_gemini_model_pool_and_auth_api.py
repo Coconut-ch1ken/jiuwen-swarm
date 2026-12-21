@@ -386,3 +386,26 @@ def test_cockpit_tailnet_read_only_allows_get_and_blocks_provider_writes(tmp_pat
     r_post = client.post('/api/factory/cockpit/model-providers/gemini/api-key', json={'api_key': 'AIzaSyReadOnlyBlocked123'})
     assert r_post.status_code == 403
 
+
+def test_worker_environment_applies_cockpit_settings_active_model_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Selecting Gemini (or Codex) in Cockpit Settings propagates into Factory worker env vars."""
+    from jiuwenswarm.factory import gui_wave_executor
+
+    pool_root = tmp_path / 'pool'
+    monkeypatch.setenv('FACTORY_MODEL_POOL_ROOT', str(pool_root))
+    pool = ModelPoolService(pool_root)
+    pool.save_routing({
+        'default_provider': 'gemini',
+        'default_model': 'gemini-2.5-pro',
+        'role_models': {'actor': 'gemini-2.5-flash'},
+    })
+
+    env = gui_wave_executor._worker_environment()
+    assert env['FACTORY_AGENT_MODEL'] == 'gemini-2.5-pro'
+    assert env['FACTORY_INTENT_MODEL'] == 'gemini-2.5-pro'
+    assert env['FACTORY_PLANNER_MODEL'] == 'gemini-2.5-pro'
+    assert env['FACTORY_SCHEDULER_MODEL'] == 'gemini-2.5-pro'
+    assert env['FACTORY_REVIEW_MODEL'] == 'gemini-2.5-pro'
+    assert env['FACTORY_ACTOR_MODEL'] == 'gemini-2.5-flash'
+
+

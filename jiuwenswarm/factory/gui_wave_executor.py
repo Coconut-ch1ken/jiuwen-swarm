@@ -187,12 +187,51 @@ def campaign_report(directory, campaign_id, digest):
     return path
 
 
+def _pool_routing_model_overrides() -> dict[str, str]:
+    """Read user-selected active model routing from Cockpit Settings (routing.json) when present."""
+    try:
+        from jiuwenswarm.server.runtime.model_pool import default_pool_root
+        routing_path = default_pool_root() / 'routing.json'
+        if not routing_path.is_file():
+            return {}
+        data = json.loads(routing_path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            return {}
+    except Exception:
+        return {}
+    default_model = str(data.get('default_model') or '').strip()
+    role_models = data.get('role_models') if isinstance(data.get('role_models'), dict) else {}
+    overrides: dict[str, str] = {}
+    if default_model:
+        overrides['FACTORY_AGENT_MODEL'] = default_model
+        overrides['FACTORY_ACTOR_MODEL'] = default_model
+        overrides['FACTORY_INTENT_MODEL'] = default_model
+        overrides['FACTORY_PLANNER_MODEL'] = default_model
+        overrides['FACTORY_SCHEDULER_MODEL'] = default_model
+        overrides['FACTORY_REVIEW_MODEL'] = default_model
+    role_env_map = {
+        'intent': 'FACTORY_INTENT_MODEL',
+        'planner': 'FACTORY_PLANNER_MODEL',
+        'scheduler': 'FACTORY_SCHEDULER_MODEL',
+        'actor': 'FACTORY_ACTOR_MODEL',
+        'reviewer': 'FACTORY_REVIEW_MODEL',
+    }
+    for role_key, env_key in role_env_map.items():
+        val = str(role_models.get(role_key) or '').strip()
+        if val:
+            overrides[env_key] = val
+    return overrides
+
+
 def _worker_environment():
     env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
     env.pop('COCKPIT_OPERATOR_TOKEN', None)
     env.pop('COCKPIT_OPERATOR_TOKEN_FILE', None)
     env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
     env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
+    overrides = _pool_routing_model_overrides()
+    if overrides:
+        env.update(overrides)
     return env
 
 
