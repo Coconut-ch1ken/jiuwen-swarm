@@ -1487,7 +1487,7 @@ def _build_objective(
 
     parts: list[str] = [f'Optimize {model_display} on {target_name}.']
     parts.extend(constraint_parts)
-    parts.append('Produce distinct, guarded llama.cpp source changes with exact greedy parity.')
+    parts.append('Produce distinct, guarded inference-engine source changes with exact greedy parity.')
     if source_basis:
         parts.append(source_basis)
     parts.append('Read the gui-cuda-op-profile task evidence and use the cuda-op-profile resource.')
