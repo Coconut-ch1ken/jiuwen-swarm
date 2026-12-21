@@ -208,12 +208,12 @@ class FactoryDecisionWrapUpRail(DeepAgentRail):
 
 _TOOL_CALL_500_RECOVERY_HINT = (
     '[FactoryToolCallRecovery] The previous model response failed with HTTP 500 during server-side '
-    'response/tool-call parsing (commonly caused by embedding a large or multi-line markdown/code '
-    'document inside a single JSON tool-call string argument). Keep every JSON tool-call string '
-    'argument short and concise (< 1,500 chars) without raw multi-line markdown or code blocks. '
-    'For large reports or maps, write the content to a file inside FACTORY_WORKSPACE first and '
-    'publish it by path with factory.evidence.publish(type="artifact", record={"path": "<file>", '
-    '"media_type": "text/markdown"}), then cite the returned artifact_id.'
+    'tool-call JSON parsing (caused by a large or complex multi-line string inside a JSON tool-call '
+    'argument). Retry with a valid, compact JSON tool call: if you have a file-write tool, write large '
+    'reports to a file inside FACTORY_WORKSPACE and publish by path with '
+    'factory.evidence.publish(type="artifact", record={"path": "<file>", "media_type": "text/markdown"}). '
+    'If you do NOT have a file-write tool, keep every inline JSON string argument short (< 600 chars), '
+    'single-paragraph plain text with NO markdown code fences, NO unescaped quotes, and NO raw newlines.'
 )
 
 

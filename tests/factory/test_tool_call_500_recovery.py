@@ -80,3 +80,13 @@ async def test_transport_retry_model_does_not_inject_hint_on_503_or_timeout(monk
     assert result == {'content': 'ok'}
     assert len(seen_calls) == 2
     assert len(seen_calls[1]) == 1
+
+
+def test_is_server_500_error_detects_stringified_openjiuwen_error():
+    err = RuntimeError(
+        '[181001] model call failed, reason: openAI API async invoke error: '
+        'InternalServerError: Error code: 500 - Failed to parse tool call arguments as JSON: '
+        '[json.exception.parse_error.101]'
+    )
+    assert transport.is_server_500_error(err) is True
+    assert transport.is_transient_transport(err) is True

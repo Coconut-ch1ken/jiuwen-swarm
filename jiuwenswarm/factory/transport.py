@@ -18,21 +18,38 @@ class TransientTransportError(RuntimeError):
 def is_server_500_error(exc):
     """Return True when an exception chain carries an HTTP 500 server error (e.g. tool-call parse 500)."""
     seen = set()
-    cur = exc
-    while cur is not None and id(cur) not in seen:
+    stack = [exc]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
         seen.add(id(cur))
         if isinstance(cur, (openai.APIStatusError, httpx.HTTPStatusError)):
             response = getattr(cur, 'response', None)
-            if response is not None and getattr(response, 'status_code', None) == 500:
+            status = getattr(response, 'status_code', None) if response is not None else None
+            if status is not None:
+                if status == 500:
+                    return True
+                continue
+        status_attr = getattr(cur, 'status_code', None)
+        if status_attr is not None:
+            if status_attr == 500:
                 return True
-        if getattr(cur, 'status_code', None) == 500:
+            continue
+        msg = str(cur)
+        if 'Error code: 500' in msg or 'Failed to parse tool call' in msg:
             return True
-        cur = cur.__cause__
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
     return False
 
 
 def is_transient_transport(exc):
     """Classify structured provider errors, including causes wrapped by openJiuwen."""
+    if is_server_500_error(exc):
+        return True
     while exc is not None:
         if isinstance(exc, (TimeoutError, ConnectionResetError, httpx.TimeoutException,
                             httpx.RemoteProtocolError, openai.APIConnectionError)):
