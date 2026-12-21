@@ -54,7 +54,7 @@ MODEL_OBJECTIVE_SCENARIOS = [
         'Nova-14B-MoE',
         'decode_throughput',
         'Accelerate Nova-14B-MoE decode throughput (tok/s) via fused MoE MMVQ kernel, off by default.',
-        'decode_tok_s',
+        'decode_tokens_per_second',
         'NOVA_MOE_MMVQ',
         id='nova-14b-moe-decode',
     ),
@@ -70,7 +70,7 @@ MODEL_OBJECTIVE_SCENARIOS = [
         'Llama-3.1-70B-FP8',
         'memory_vram',
         'Reduce Llama-3.1-70B-FP8 peak VRAM (MB) via quantized KV-cache layout, off by default.',
-        'peak_vram_mb',
+        'sampled_peak_memory_bytes',
         'LLAMA_KV_Q8',
         id='llama-70b-memory',
     ),
@@ -168,7 +168,7 @@ def test_chunk1_propose_accepts_valid_ccs_across_models_and_objectives(
         f'The {model_name} gate reads {env_gate}; unset preserves stock outputs byte-for-byte.'
     )
 
-    turn = scheduler.issue_turn(store, task_id, 'integrate', mode='finalize')
+    turn = scheduler.issue_turn(store, task_id, 'integrate', 1, deadline_s=60, mode='finalize')
     monkeypatch.setenv('FACTORY_AGENT_ROLE', 'scheduler')
     monkeypatch.setenv('FACTORY_SCHEDULER_TURN', turn['token'])
 
@@ -203,7 +203,7 @@ def test_chunk1_propose_accepts_empty_checker_tools_shape_from_scheduler_md(
     proposal = draft_final(prelim)
     proposal['ccs'] = [{'cc': CC, 'outputs': ['engine_map'], 'checker': {'tools': []}}]
 
-    turn = scheduler.issue_turn(store, task_id, 'inspect_engine', mode='finalize')
+    turn = scheduler.issue_turn(store, task_id, 'inspect_engine', 1, deadline_s=60, mode='finalize')
     monkeypatch.setenv('FACTORY_AGENT_ROLE', 'scheduler')
     monkeypatch.setenv('FACTORY_SCHEDULER_TURN', turn['token'])
 
@@ -244,7 +244,7 @@ def test_chunk1_propose_rejects_invalid_or_missing_ccs_cleanly(
     proposal = good_final(prelim)
     mutate(proposal)
 
-    turn = scheduler.issue_turn(store, task_id, 'integrate', mode='finalize')
+    turn = scheduler.issue_turn(store, task_id, 'integrate', 1, deadline_s=60, mode='finalize')
     monkeypatch.setenv('FACTORY_AGENT_ROLE', 'scheduler')
     monkeypatch.setenv('FACTORY_SCHEDULER_TURN', turn['token'])
 
@@ -489,11 +489,11 @@ def test_chunk3_node_check_dispatch_accepts_empty_verifier_inputs_for_determinis
     task_id = 'chunk3-dispatch-det'
     prelim = _seed_inspect_task(
         store, tmp_path, monkeypatch,
-        task_id=task_id, model_name='Nova-14B-MoE', objective='memory_vram', review=False,
+        task_id=task_id, model_name='Nova-14B-MoE', objective='memory_vram', review=True,
     )
     final = draft_final(prelim)
     final['ccs'] = [{'cc': CC, 'outputs': ['engine_map'], 'checker': {'tools': []}}]
-    assert scheduler.finalize(store, task_id, 'inspect_engine', final, 'Deterministic inspection.')['admitted']
+    assert scheduler.finalize(store, task_id, 'inspect_engine', final, 'Bind inspect capsule.')['admitted']
 
     workspace = tmp_path / 'chunk3-det-ws'
     workspace.mkdir(parents=True)
@@ -521,14 +521,19 @@ def test_chunk3_node_check_dispatch_accepts_empty_verifier_inputs_for_determinis
         }},
     )
 
-    # Patch NodeChecks.start to run synchronously inside dispatch so no background subprocess is needed.
+    # Inject RoleReviewer and synchronous execution into NodeChecks for offline dispatch testing.
+    orig_init = NodeChecks.__init__
     orig_start = NodeChecks.start
+
+    def patched_init(self, host, *args, **kwargs):
+        kwargs.setdefault('reviewer', RoleReviewer())
+        return orig_init(self, host, *args, **kwargs)
 
     def sync_start(self, *args, **kwargs):
         kwargs['background'] = False
         return orig_start(self, *args, **kwargs)
 
-    with patch.object(NodeChecks, 'start', sync_start):
+    with patch.object(NodeChecks, '__init__', patched_init), patch.object(NodeChecks, 'start', sync_start):
         res = dispatch(
             store.scoped(task_id),
             task_id,
