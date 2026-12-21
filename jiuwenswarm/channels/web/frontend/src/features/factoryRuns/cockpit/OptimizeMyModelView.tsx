@@ -77,6 +77,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
   const [modelInitialized, setModelInitialized] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
+  const [startFromBest, setStartFromBest] = useState(true);
   const [stopping, setStopping] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [launchNotice, setLaunchNotice] = useState<string | null>(null);
@@ -196,6 +197,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
         deliveries_per_run: budget.deliveriesPerRun,
         dimension_shape: budget.dimensionShape,
         carry_over_best: true,
+        initial_parent_winner: startFromBest ? 'latest' : null,
         model_id: plan.modelId,
       });
       if (res.ok && res.campaign) {
@@ -847,6 +849,46 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                   <ShieldCheck size={11} aria-hidden style={{ marginRight: 3 }} />
                   Exact Accuracy Guard
                 </span>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 11.5, fontWeight: 700, color: '#475569' }}>Starting Point:</span>
+                <button
+                  type="button"
+                  onClick={() => setStartFromBest(true)}
+                  data-testid="optimize-start-best"
+                  title="Build on top of the best previously certified winner for this hardware/model (falls back to stock llama.cpp if none exists)"
+                  style={{
+                    padding: '5px 11px',
+                    borderRadius: 999,
+                    border: `1px solid ${startFromBest ? '#059669' : '#cbd5e1'}`,
+                    background: startFromBest ? '#ecfdf5' : '#fff',
+                    color: startFromBest ? '#047857' : '#475569',
+                    fontSize: 11.5,
+                    fontWeight: startFromBest ? 700 : 500,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Continue from Best Winner
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStartFromBest(false)}
+                  data-testid="optimize-start-stock"
+                  title="Start fresh from the pinned stock llama.cpp baseline"
+                  style={{
+                    padding: '5px 11px',
+                    borderRadius: 999,
+                    border: `1px solid ${!startFromBest ? '#2563eb' : '#cbd5e1'}`,
+                    background: !startFromBest ? '#eff6ff' : '#fff',
+                    color: !startFromBest ? '#1d4ed8' : '#475569',
+                    fontSize: 11.5,
+                    fontWeight: !startFromBest ? 700 : 500,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Fresh Stock llama.cpp
+                </button>
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
