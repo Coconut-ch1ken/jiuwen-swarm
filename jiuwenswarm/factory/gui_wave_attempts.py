@@ -56,11 +56,12 @@ def diagnostic(code, stage, exit_code=None):
     return row
 
 
-def model_bridge_failed(error) -> bool:
+def model_bridge_failed(error, *, stage) -> bool:
     text = error.lower() if isinstance(error, str) else ''
-    return any(marker in text for marker in (
-        'model bridge retries exhausted', 'model bridge unavailable after', 'model_transport_failed',
-    ))
+    # Intent and Planner record bridge outages as transport failures. The Scheduler
+    # uses that same classification for an unreachable model endpoint.
+    return ('model bridge retries exhausted' in text or 'model bridge unavailable after' in text
+            or (stage in ('intent', 'planner') and 'model_transport_failed' in text))
 
 
 def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
@@ -72,7 +73,7 @@ def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
         return diagnostic('iteration_exhausted', 'factory')
     if text.startswith('scheduler did not settle ') and re.search(r': replan (?:request )?[0-9a-f]{32}:', text):
         return diagnostic('scheduler_replan', 'factory')
-    if model_bridge_failed(text):
+    if model_bridge_failed(text, stage=stage):
         return diagnostic('model_bridge_unavailable', 'factory' if text.startswith('scheduler did not settle ') else stage)
     if 'clone' in text and ('git' in text or 'source' in text):
         code = re.search(r'(?:exit(?:ed)?(?: (?:code|status))?|returned non-zero exit status|returncode)\s*[=:]?\s*(\d{1,3})\b', text)

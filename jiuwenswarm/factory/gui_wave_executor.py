@@ -259,9 +259,8 @@ def _worker_environment(*, fresh=False, release=False):
     env.pop('COCKPIT_RELEASE_TOKEN', None)
     env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
     env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
-    overrides = _pool_routing_model_overrides()
-    if overrides:
-        env.update(overrides)
+    if not (fresh or release):
+        env.update(_pool_routing_model_overrides())
     return env
 
 

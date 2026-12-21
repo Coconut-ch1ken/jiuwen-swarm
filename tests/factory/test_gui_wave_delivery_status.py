@@ -40,9 +40,15 @@ def managed_wave(tmp_path, monkeypatch, wave_java):
     monkeypatch.setattr(wave, 'gpu_locks', lambda gpus: nullcontext())
     contract = Path(__file__).with_name('fixtures') / 'bluezone-stock-contract.yaml'
     planned, measured = [], []
+    contracts = {}
 
-    async def compile_intent(grounding, folder, *, delivery_count, **kwargs):
+    async def compile_intent(grounding, folder, *, delivery_count, docs, **kwargs):
         folder.mkdir()
+        # Retain the input pins that the real Scheduler would admit for this Intent.
+        contracts[folder.name] = {'inputs': {
+            doc['id']: dict(sha256=lab_build.sha256_file(Path(doc['path'])), size=Path(doc['path']).stat().st_size)
+            for doc in docs
+        }}
         document = yaml.safe_load(contract.read_text())
         document['contract']['id'] = grounding['task_id']
         document['delivery'].update(min_deliveries=delivery_count, max_deliveries=delivery_count)
@@ -55,9 +61,9 @@ def managed_wave(tmp_path, monkeypatch, wave_java):
         wave.write_json(folder / 'selection.json', {})
         return {'state': 'succeeded'}
 
-    def admit(graph, home, *, task_id, **kwargs):
+    def admit(graph, home, *, task_id, source_intent_id, **kwargs):
         with Store(home) as store:
-            store.create_task(dict(task_id=task_id, objective='Improve decode',
+            store.create_task(dict(task_id=task_id, contract_id=source_intent_id, objective='Improve decode',
                                    source=dict(pre_integration_commit='1' * 40)))
         return dict(task_id=task_id, run_id=graph.parent.name)
 
@@ -71,6 +77,7 @@ def managed_wave(tmp_path, monkeypatch, wave_java):
     monkeypatch.setattr(intent_compiler, 'compile_intent', compile_intent)
     monkeypatch.setattr(ai_planner, 'synthesize', synthesize)
     monkeypatch.setattr(scheduler_handoff, 'ingest_graph_for_scheduler', admit)
+    monkeypatch.setattr('jiuwenswarm.factory.contract.load_for_task', lambda task, cid: contracts[cid])
     monkeypatch.setattr(wave, '_prebuild_shared_sources', lambda *args, **kwargs: {})
     monkeypatch.setattr(wave, '_stage_build', lambda row, *args, **kwargs: (
         dict(executable_sha256=row['bundle_sha256'], runtime_libraries={}), row['bundle']))

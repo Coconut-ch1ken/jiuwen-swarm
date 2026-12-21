@@ -92,7 +92,7 @@ def _stage_status(directory, identity, stage, folder):
         if stage == 'planner' and isinstance(error, str) and error.startswith('TLC unavailable:'):
             tool = 'planner_java_unavailable' if 'FACTORY_JAVA' in error else 'planner_tlc_unavailable'
             details = diagnostic(tool, stage)
-        elif model_bridge_failed(error):
+        elif model_bridge_failed(error, stage=stage):
             details = diagnostic('model_bridge_unavailable', stage)
     if state in ('running', 'succeeded', 'failed', 'rejected', 'awaiting_cc'):
         details['stage_status'] = state

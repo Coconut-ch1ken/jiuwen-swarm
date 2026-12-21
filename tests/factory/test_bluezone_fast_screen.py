@@ -404,6 +404,8 @@ def test_paired_lab_waits_only_for_busy_gpus(tmp_path, monkeypatch, lab_run, con
         holder.enter_context(gpu_locks([second]))
         if contention == 'temporary':
             assert benchmark()[0]['parity'] and 6 <= sum(sleeps) < 8
+            # Only the queue advances this clock. It must not inflate the measured sweep.
+            assert json.loads((tmp_path / 'lab/sweep.json').read_bytes())['elapsed_s'] == 0
         else:
             with pytest.raises(GpuLeaseBusy) as exc:
                 benchmark()
@@ -987,6 +989,8 @@ def test_failed_stage_receipt_keeps_specific_model_diagnostic(tmp_path, monkeypa
 
 @pytest.mark.parametrize('configured', [None, 'configured-actor'])
 def test_resident_worker_uses_configured_actor_or_default(tmp_path, monkeypatch, configured):
+    pool = tmp_path / 'pool'
+    monkeypatch.setenv('FACTORY_MODEL_POOL_ROOT', str(pool))
     if configured is None:
         monkeypatch.delenv('FACTORY_ACTOR_MODEL', raising=False)
     else:
@@ -1007,6 +1011,11 @@ print(os.environ['FACTORY_ACTOR_MODEL'], os.environ['FACTORY_REVIEW_MODEL'])
     log = tmp_path / 'gui-wave-crun-123456789abc-iter1' / 'worker.log'
     assert log.read_text().strip() == f'{expected} independent-reviewer'
     assert executor._worker_environment()['FACTORY_ACTOR_MODEL'] == expected
+    assert executor._worker_environment(fresh=True).get('FACTORY_ACTOR_MODEL') == configured
+    assert executor._worker_environment(release=True)['FACTORY_ACTOR_MODEL'] == executor.ACTOR_MODEL
+
+    executor.write_json(pool / 'routing.json', {'role_models': {'actor': 'pool-actor'}})
+    assert executor._worker_environment()['FACTORY_ACTOR_MODEL'] == 'pool-actor'
     assert executor._worker_environment(fresh=True).get('FACTORY_ACTOR_MODEL') == configured
     assert executor._worker_environment(release=True)['FACTORY_ACTOR_MODEL'] == executor.ACTOR_MODEL
 
