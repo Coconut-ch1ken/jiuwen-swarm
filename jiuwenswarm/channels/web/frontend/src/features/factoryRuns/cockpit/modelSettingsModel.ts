@@ -47,7 +47,7 @@ export function defaultModelForProvider(
     const list = snapshot.providers[provider]?.models ?? [];
     if (list.length > 0) return list[0];
   }
-  return provider === 'gemini' ? 'gemini-2.5-pro' : 'gpt-6.2-sol';
+  return provider === 'gemini' ? 'gemini-3.1-pro-preview' : 'gpt-6.2-sol';
 }
 
 export function activePoolSummary(snapshot: ModelProvidersSnapshot | null): {
