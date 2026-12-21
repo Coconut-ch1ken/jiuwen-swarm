@@ -470,6 +470,10 @@ class WaveExecutor:
                 release=bool(release),
                 model_snapshot=spec.get('model_snapshot') or campaign.get('model_snapshot'),
             )
+            if spec.get('target_profile') == BLUEZONE and not env.get('FACTORY_GPU_LOCK_DIR'):
+                from .gui_wave_isolation import installed_bluezone_lock_dir
+                if lock_dir := installed_bluezone_lock_dir():
+                    env['FACTORY_GPU_LOCK_DIR'] = lock_dir
             # A worker in its own session may outlive Cockpit. Keep both the lab and
             # the specific attempt leased until the last owner exits.
             launch = {'pass_fds': (lock.fileno(), owner.fileno())}

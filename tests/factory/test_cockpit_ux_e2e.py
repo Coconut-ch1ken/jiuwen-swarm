@@ -1316,7 +1316,7 @@ def test_issue_471_connect_lab_modal_and_default_model_ordering(browser, cockpit
             })
             return
         if path == "/api/factory/cockpit/remote-lab/config" and req.method == "GET":
-            route.fulfill(json={"lab_url": "http://100.95.174.50:19225", "has_token": False, "model_endpoint": "", "review_model": ""})
+            route.fulfill(json={"lab_url": "http://100.95.174.50:19225/", "has_token": True, "model_endpoint": "", "review_model": ""})
             return
         if path == "/api/factory/cockpit/remote-lab/test" and req.method == "POST":
             body = req.post_data_json or {}
@@ -1346,7 +1346,18 @@ def test_issue_471_connect_lab_modal_and_default_model_ordering(browser, cockpit
         # 2) Connect Lab modal: unreachable Lab failure-bait -> human-readable error, 0 console errors
         page.get_by_test_id("cockpit-connect-lab-btn").click()
         expect(page.get_by_test_id("connect-lab-modal")).to_be_visible()
-        page.get_by_test_id("connect-lab-url-input").fill("http://127.0.0.1:19999")
+        url = page.get_by_test_id("connect-lab-url-input")
+        token = page.get_by_test_id("connect-lab-token-input")
+        expect(url).to_have_value("http://100.95.174.50:19225/")
+        expect(token).to_have_attribute("placeholder", "Leave blank to keep existing token")
+        token.fill("pasted-token")
+        url.fill("http://100.95.174.50:19225")
+        expect(token).to_have_value("pasted-token")
+        expect(token).to_have_attribute("placeholder", "Leave blank to keep existing token")
+        url.fill("http://100.95.174.50:19225/other")
+        expect(token).to_have_value("")
+        expect(token).to_have_attribute("placeholder", "Enter the Factory token for this Lab")
+        url.fill("http://127.0.0.1:19999")
         page.get_by_test_id("connect-lab-test-btn").click()
         banner = page.get_by_test_id("connect-lab-status-banner")
         expect(banner).to_contain_text("Connection refused")
@@ -1358,8 +1369,15 @@ def test_issue_471_connect_lab_modal_and_default_model_ordering(browser, cockpit
         page.get_by_test_id("connect-lab-test-btn").click()
         expect(banner).to_contain_text("Authentication rejected")
 
-        # 4) Healthy connection -> Connected · 2x RTX 4080 SUPER + Save & Connect succeeds
-        page.get_by_test_id("connect-lab-token-input").fill("valid-token")
+        # 4) Editing connection details clears the last verdict before another test.
+        token.fill("valid-token")
+        expect(banner).to_have_count(0)
+        page.get_by_test_id("connect-lab-test-btn").click()
+        expect(banner).to_contain_text("Connected · 2x RTX 4080 SUPER")
+        page.get_by_test_id("connect-lab-url-input").fill("http://127.0.0.1:19220")
+        expect(banner).to_have_count(0)
+        expect(token).to_have_value("")
+        token.fill("valid-token")
         page.get_by_test_id("connect-lab-test-btn").click()
         expect(banner).to_contain_text("Connected · 2x RTX 4080 SUPER")
         page.get_by_test_id("connect-lab-save-btn").click()

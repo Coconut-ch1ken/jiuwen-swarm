@@ -217,7 +217,13 @@ export function LabWorkbenchPanel({
         <span className={`ck-pill ${labBadge.pillClass}`}>
           {labLoop?.source ?? 'offline'} · {labBadge.label}
         </span>
-        <span className="ck-pill ck-pill-muted ck-mono">Online devices · {snapshot?.kpi.lab.online_devices ?? 0}</span>
+        <span className="ck-pill ck-pill-muted ck-mono" data-testid="factory-runs-lab-device-count">
+          {queue.available
+            ? `Online devices · ${snapshot?.kpi.lab.online_devices ?? 0}`
+            : targets.length
+              ? `Reachable targets · ${targets.filter((item) => item.reachable || item.ready).length}`
+              : 'Online devices unknown'}
+        </span>
         <button
           type="button"
           className="ck-btn ck-btn-l2"
@@ -240,12 +246,8 @@ export function LabWorkbenchPanel({
       <div>
         <div className="ck-card-title">
           <span>Tier 2 · Lab Manager (Gateway, Queue, Index &amp; Custody)</span>
-          <span className={`ck-pill ${labBadge.pillClass}`}>
-            {labLoop?.source === 'lab_loop_gateway'
-              ? 'HTTP :19220 LIVE'
-              : labLoop?.source === 'lab_http'
-                ? 'HTTP :8790 LIVE'
-                : labBadge.label}
+          <span className={`ck-pill ${labBadge.pillClass}`} data-testid="factory-runs-lab-manager-status">
+            {labLoop?.status === 'live' ? (queue.available ? 'Queue live' : 'Health reachable') : labBadge.label}
           </span>
         </div>
 
@@ -767,7 +769,8 @@ export function LabWorkbenchPanel({
 
       {subTab !== 'reports' && !queue.available && (
         <div className="ck-banner-notice" data-testid="factory-runs-lab-queue-unavailable">
-          Live queue unavailable.{requests.length > 0 && ' Requests show their last recorded status.'}
+          Live queue unavailable. {labLoop?.queue?.unavailable_reason ?? 'Check the Manager connection in Connect Lab.'}
+          {requests.length > 0 && ' Requests show their last recorded status.'}
         </div>
       )}
       {devices && subTab !== 'reports' && <DeviceQueue devices={devices} shared={labLoop?.queue?.shared_pending} />}

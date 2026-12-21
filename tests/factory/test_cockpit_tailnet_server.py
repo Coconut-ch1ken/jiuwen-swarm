@@ -102,8 +102,9 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
             page.goto(f'{origin}/')
         expect(page.get_by_test_id('optimize-my-model-view')).to_be_visible()
         assert any(row['wave_id'] == wave.name for row in snapshot.value.json()['cdr_waves']['waves'])
-        page.get_by_test_id('optimize-open-dev-cockpit').click()
         expect(page.get_by_test_id('unified-cockpit-shell')).to_be_visible()
+        page.get_by_test_id('cockpit-nav-overview').click()
+        expect(page.get_by_test_id('three-loop-flywheel')).to_be_visible()
         expect(page.get_by_test_id('cockpit-nav-benchmark')).to_contain_text('314.1 tok/s')
         page.get_by_test_id('cockpit-nav-benchmark').click()
         expect(page.get_by_test_id('live-roofline-chart-card')).to_be_visible()
@@ -1062,18 +1063,20 @@ def test_issue_453_and_471_active_graph_model_order_and_remote_lab_endpoints(tmp
     # 2) #471: local HTTP stub Lab server testing healthy, bad token (401), and unreachable URLs
     class _LabStub(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
-            auth = self.headers.get('Authorization', '')
-            if auth != 'Bearer secret-lab-tok-999':
-                self.send_response(401)
-                self.end_headers()
-                self.wfile.write(b'{"detail":"unauthorized"}')
+            if self.path == '/v1/targets':
+                body = {'targets': [{'target_id': 'bluezone-01', 'hardware': '2x RTX 4080 SUPER (sm_89)'}]}
+            elif self.path == '/v1/queue':
+                if self.headers.get('Authorization') != 'Bearer secret-lab-tok-999':
+                    self.send_error(401)
+                    return
+                body = {'deliveries': [], 'devices': [], 'pending': []}
+            else:
+                self.send_error(404)
                 return
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
-            self.wfile.write(json.dumps({
-                'targets': [{'target_id': 'bluezone-01', 'hardware': '2x RTX 4080 SUPER (sm_89)', 'profile': 'bluezone-sm89'}]
-            }).encode())
+            self.wfile.write(json.dumps(body).encode())
 
         def log_message(self, format, *args):  # noqa: A002
             return

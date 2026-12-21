@@ -17,6 +17,77 @@ POSIX_ONLY = pytest.mark.skipif(os.name == 'nt', reason='POSIX-only Lab Agent bo
 
 
 @POSIX_ONLY
+def test_cockpit_worker_uses_agent_provisioned_gpu_locks(tmp_path, monkeypatch):
+    import sys
+
+    from jiuwenswarm.factory import fresh_bluezone
+    from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
+    from jiuwenswarm.factory.gui_wave_isolation import gpu_locks, installed_bluezone_lock_dir
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.delenv('FACTORY_GPU_LOCK_DIR', raising=False)
+    monkeypatch.delenv('FACTORY_LAB_NATIVE_GPU_DEVICE', raising=False)
+    monkeypatch.delenv('FACTORY_BLUEZONE_GPU_IDS', raising=False)
+    monkeypatch.delenv('FACTORY_BLUEZONE_LAB_MAILBOX_URL', raising=False)
+    monkeypatch.setenv('FACTORY_LAB_DISPATCH_DB', str(tmp_path / 'dispatch.sqlite'))
+    monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'live-model')
+    gpus = [GPU_UUID, 'GPU-22345678-1234-5678-9abc-123456789abc']
+    monkeypatch.setattr(lab_agent_bootstrap, 'detect_gpus', lambda: gpus)
+    assert installed_bluezone_lock_dir() is None
+    with pytest.raises(ValueError, match='FACTORY_GPU_LOCK_DIR'):
+        fresh_bluezone._path('FACTORY_GPU_LOCK_DIR', directory=True)
+    assert lab_agent_bootstrap.main(['--init', '--target-profile', 'bluezone-sm89']) == 0
+    root = tmp_path / '.local/share/lab-loop/gpu-locks'
+    assert installed_bluezone_lock_dir() == str(root)
+    assert fresh_bluezone._path('FACTORY_GPU_LOCK_DIR', directory=True) == root.resolve()
+    lock = root / f'{GPU_UUID}.lock'
+    inode = lock.stat().st_ino
+
+    worker = """
+import json, os, sys
+from pathlib import Path
+from jiuwenswarm.factory import bluezone_wave_dispatch
+from jiuwenswarm.factory.gui_wave_isolation import gpu_locks, GpuLeaseBusy
+
+*gpus, request, output = sys.argv[1:]
+assert os.environ['FACTORY_ACTOR_MODEL'] == 'frozen-model'
+try:
+    with gpu_locks(gpus):
+        state = 'acquired'
+except GpuLeaseBusy:
+    state = 'busy'
+except RuntimeError:
+    state = 'unavailable'
+if state != 'unavailable':
+    bluezone_wave_dispatch.preflight(Path(request).parent, gpus)
+wave = json.loads(Path(request).read_text())['wave_id']
+Path(output).write_text(json.dumps(dict(status='awaiting_lifecycle', wave_id=wave, lease=state)))
+"""
+    executor = WaveExecutor(tmp_path / 'waves')
+
+    def launch(iteration):
+        campaign = {'campaign_id': 'crun-123456789abc', 'model_snapshot': {'env': {'FACTORY_ACTOR_MODEL': 'frozen-model'}}}
+        result = executor.run(campaign, iteration, {'target_profile': 'bluezone-sm89'},
+                              [sys.executable, '-c', worker, *gpus])
+        return result['lease']
+
+    with gpu_locks([GPU_UUID], lock_dir=root):
+        assert launch(1) == 'busy'
+    assert launch(2) == 'acquired'
+    assert lock.stat().st_ino == inode
+    assert 'FACTORY_GPU_LOCK_DIR' not in os.environ
+    assert os.environ['FACTORY_ACTOR_MODEL'] == 'live-model'
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(tmp_path / 'missing'))
+    with pytest.raises(ValueError, match='FACTORY_GPU_LOCK_DIR'):
+        fresh_bluezone._path('FACTORY_GPU_LOCK_DIR', directory=True)
+    assert launch(3) == 'unavailable'
+    monkeypatch.delenv('FACTORY_GPU_LOCK_DIR')
+    lock.unlink()
+    assert launch(4) == 'unavailable'
+    assert not lock.exists()
+
+
+@POSIX_ONLY
 def test_init_gpu_state_and_check(tmp_path, monkeypatch, capsys):
     shared_locks = tmp_path / 'shared-gpu-locks'
     monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(shared_locks))

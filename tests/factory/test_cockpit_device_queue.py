@@ -58,6 +58,89 @@ def gateway(tmp_path, monkeypatch):
         yield client, queue
 
 
+def test_endpoint_credentials_follow_normalized_lab_url(monkeypatch):
+    monkeypatch.setenv('FACTORY_LAB_TOKEN', 'factory-token')
+    monkeypatch.setenv('FACTORY_LAB_RSI_TOKEN', 'rsi-token')
+    url = 'http://lab.test:19225/manager'
+    configured = cockpit_adapters.LabBridgeAdapter(manager_url=url + '/')
+    same = configured.for_endpoint(f' {url}/// ', '')
+    assert same._resolved_url() == url
+    assert same.secrets() == ('factory-token', 'rsi-token')
+    for other in ('http://lab.test:19225/other', 'https://lab.test:19225/manager', 'http://other.test:19225/manager'):
+        assert same.for_endpoint(other, '').secrets() == ()
+        assert same.for_endpoint(other, 'new-token').secrets() == ('new-token',)
+    assert configured.secrets() == ('factory-token', 'rsi-token')
+
+
+def test_connect_lab_requires_protected_manager_access(cluster, tmp_path, monkeypatch):
+    manager, api, _ = cluster
+    base = '/api/factory/cockpit/remote-lab'
+    app = create_cockpit_app(dist_dir=ux.DIST, lab_url=api.url, rsi_url='', read_only=False,
+                             extra_stores=[tmp_path], rsi_ops_dir=tmp_path / 'rsi')
+    with TestClient(app, base_url=ux.OFFLINE_ORIGIN) as client:
+        def probe(**kwargs):
+            payload = {'lab_url': api.url + '/', **kwargs}
+            return client.post(base + '/test', json=payload).json()
+
+        # Manager targets are public, but the queue requires the Factory role.
+        for token, status in [('', 401), ('wrong-credential', 401), ('rsi', 403)]:
+            result = probe(token=token)
+            assert not result['ok'] and not result['auth_ok'] and result['reachable']
+            assert result['status'] == 'auth_failed' and result['http_status'] == status
+            assert str(status) in result['error'] and 'wrong-credential' not in result['error']
+        monkeypatch.setenv('FACTORY_LAB_TOKEN_FILE', str(tmp_path / 'absent'))
+        assert not client.get(base + '/config').json()['has_token']
+        monkeypatch.setenv('FACTORY_LAB_TOKEN_FILE', str(manager.factory_token_file))
+        verified = probe()
+        assert verified['ok'] and verified['auth_ok'] and verified['targets_count'] == 4
+        assert not probe(token='wrong-credential')['ok']
+        assert client.get('/api/factory/cockpit/lab/requests').json()['queue']['devices']
+        # A direct mailbox at another URL accepts the same Factory token. It
+        # must not receive that credential from a blank test or a blank save.
+        mailbox = manager.targets_cfg['pc-a']['mailbox_url']
+        assert probe(lab_url=mailbox)['http_status'] == 401
+        worker = probe(lab_url=mailbox, token='worker')
+        assert worker['status'] == 'auth_failed' and not worker['ok'] and not worker['auth_ok']
+        receipts = probe(lab_url=mailbox, token='factory')
+        assert receipts['ok'] and 'delivery receipts' in receipts['summary']
+        assert client.get(base + '/config').json()['lab_url'] == api.url
+        saved = client.post(base + '/config', json={'lab_url': mailbox}).json()['config']
+        assert not saved['has_token']
+        assert probe(lab_url=mailbox)['http_status'] == 401
+        assert not os.environ.get('FACTORY_LAB_MANAGER_URL')
+        assert '401' in client.get('/api/factory/cockpit/lab/requests').json()['queue']['unavailable_reason']
+
+
+@pytest.mark.parametrize('code, body, expected', [
+    (200, {'raw': '<html>private</html>'}, 'Invalid queue response'),
+    (200, {'targets': []}, 'Invalid queue response'),
+    (200, {'deliveries': ['private']}, 'Invalid queue response'),
+    (200, {'devices': [], 'pending': [dict(request_id='test', state='active', target_id={})]},
+     'Invalid queue response'),
+    (302, {}, 'HTTP 302'),
+    (404, {}, 'HTTP 404'),
+    (503, {'error': 'private'}, 'HTTP 503'),
+    (None, None, 'network'),
+])
+def test_connect_lab_rejects_unusable_queue(gateway, monkeypatch, code, body, expected):
+    def remote(url, method, path, **kwargs):
+        if path == '/v1/queue':
+            if code is None:
+                raise TimeoutError('private')
+            return code, body
+        return 200, {'targets': []}
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', remote)
+    result = cockpit_adapters.LabBridgeAdapter(manager_url='http://lab.test').test_queue_access()
+    assert not result['ok'] and not result['auth_ok']
+    assert result['reachable'] == bool(code)
+    assert expected in result['error'] and 'private' not in result['error']
+    client, _ = gateway
+    lab = client.get('/api/factory/cockpit/lab/requests').json()
+    assert not lab['gateway_capabilities']['queue']
+    assert lab['queue']['unavailable_reason'] == result['error']
+
+
 def test_cockpit_tracks_real_manager_assignments_and_offline_leases(cluster, tmp_path, monkeypatch):
     manager, api, workers = cluster
     heart(workers['pc-a'], 1)  # Two mailbox names share one GPU. Only pc-b owns the request.
@@ -140,7 +223,56 @@ def test_bad_or_legacy_device_data_preserves_delivery_history(gateway, legacy):
     else:
         source['devices'][0]['queue_depth'] = True
     queue = client.get('/api/factory/cockpit/lab/requests').json()['queue']
+    reason = queue.pop('unavailable_reason')
+    assert ('delivery receipts' if legacy else 'Invalid queue response') in reason
     assert queue == dict(deliveries=source['deliveries'], unavailable_targets=['spark-b'])
+
+
+@pytest.mark.skipif(not (ux.DIST / 'index.html').is_file(), reason='Build the Cockpit SPA first')
+def test_connect_lab_recovers_live_queue_in_browser(browser, cluster, tmp_path):
+    from playwright.sync_api import expect
+
+    manager, api, _ = cluster
+    send(api, 1, target_affinity='pc-b')
+    manager.dispatcher.tick()
+    # Keep the Manager credential distinct from both the worker token and the
+    # literal "factory" keys in the snapshot, which would be redacted.
+    credential = 'cockpit-queue-test-credential'
+    manager.factory_token_file = tmp_path / 'cockpit.token'
+    manager.factory_token_file.write_text(credential)
+    app = create_cockpit_app(dist_dir=ux.DIST, lab_url=api.url, rsi_url='', read_only=False,
+                             extra_stores=[tmp_path], rsi_ops_dir=tmp_path / 'rsi')
+    with TestClient(app, base_url=ux.OFFLINE_ORIGIN) as client:
+        backend = ux.OfflineCockpit(client)
+        prefix = ux.OFFLINE_ORIGIN + '/api/factory/cockpit/remote-lab/'
+
+        def route_lab(route):
+            req = route.request
+            if req.method == 'POST' and req.url in (prefix + 'test', prefix + 'config'):
+                response = client.post(req.url, json=req.post_data_json)
+                assert credential not in response.text
+                route.fulfill(status=response.status_code, json=response.json())
+            else:
+                backend.route(route)
+
+        page = browser.new_page(viewport={'width': 1280, 'height': 800}, service_workers='block')
+        try:
+            page.route('**/*', route_lab)
+            page.route_web_socket('**/*', lambda socket: socket.close())
+            page.goto(ux.OFFLINE_ORIGIN + '/software-factory/cockpit?loop=lab')
+            notice = page.get_by_test_id('factory-runs-lab-queue-unavailable')
+            expect(notice).to_contain_text('HTTP 401')
+            page.get_by_test_id('cockpit-connect-lab-btn').click()
+            expect(page.get_by_test_id('connect-lab-url-input')).to_have_value(api.url)
+            for token, message in [('rsi', 'HTTP 403'), (credential, 'Connected')]:
+                page.get_by_test_id('connect-lab-token-input').fill(token)
+                page.get_by_test_id('connect-lab-test-btn').click()
+                expect(page.get_by_test_id('connect-lab-status-banner')).to_contain_text(message)
+            page.get_by_test_id('connect-lab-save-btn').click()
+            expect(page.get_by_test_id('factory-runs-lab-device-pc-b')).to_contain_text(rid(1))
+            expect(notice).to_have_count(0)
+        finally:
+            page.close()
 
 
 @pytest.mark.skipif(not (ux.DIST / 'index.html').is_file(), reason='Build the Cockpit SPA first')
@@ -165,7 +297,7 @@ def test_overview_distinguishes_device_queue_from_stored_requests(browser, gatew
         if path == '/v1/queue':
             return queue_response
         if path == '/v1/targets':
-            return 200, {'targets': []}
+            return 200, {'targets': [{'target_id': 'pc-a', 'health': {'reachable': True}}]}
         return remote(url, method, path, **kwargs)
 
     monkeypatch.setattr(cockpit_adapters.FactoryLoopAdapter, 'collect', with_history)
@@ -187,6 +319,12 @@ def test_overview_distinguishes_device_queue_from_stored_requests(browser, gatew
         card.click()
         notice = page.get_by_test_id('factory-runs-lab-queue-unavailable')
         expect(notice).to_contain_text('last recorded status')
+        expect(notice).to_contain_text('HTTP 401')
+        expect(notice).to_contain_text('Factory token in Connect Lab')
+        expect(page.get_by_test_id('factory-runs-lab-device-count')).to_have_text('Reachable targets · 1')
+        queue_response = (403, {})
+        page.get_by_test_id('cockpit-refresh-btn').click()
+        expect(notice).to_contain_text('HTTP 403')
         page.get_by_role('button', name='Open records (2)').click()
         history = page.get_by_test_id('factory-runs-lab-request-queue-scroll')
         request_id = history.get_by_title(f'Copy full ID: {rid(1)}', exact=True)

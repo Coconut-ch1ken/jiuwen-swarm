@@ -91,7 +91,12 @@ def original_cell(value):
 
 
 def _path(key, *, directory=False, executable=False):
-    path = Path(os.environ.get(key, '')).expanduser()
+    value = os.environ.get(key)
+    if not value and key == 'FACTORY_GPU_LOCK_DIR':
+        # Admission runs in Cockpit before WaveExecutor prepares the child environment.
+        from .gui_wave_isolation import installed_bluezone_lock_dir
+        value = installed_bluezone_lock_dir()
+    path = Path(value or '').expanduser()
     if (not path.is_absolute() or not (path.is_dir() if directory else path.is_file())
             or not os.access(path, os.R_OK | (os.X_OK if directory or executable else 0))):
         raise ValueError(f'{key} must name an accessible {"directory" if directory else "staged file"}')

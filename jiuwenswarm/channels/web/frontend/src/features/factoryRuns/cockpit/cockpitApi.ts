@@ -841,6 +841,7 @@ export interface CockpitSnapshot {
         unavailable_targets?: string[];
         devices?: LabDevice[];
         shared_pending?: number;
+        unavailable_reason?: string;
       };
       measurement_index?: LabMeasurementIndexSummary;
       requests: LabRequestSummary[];
@@ -1076,6 +1077,7 @@ function validateSnapshot(value: unknown): CockpitSnapshot {
           unavailable_targets: optional(list(string)),
           devices: optional(list(labDevice)),
           shared_pending: optional(rowIndex),
+          unavailable_reason: optional(string),
         }),
       ),
     })(value.loops.lab)

@@ -17,8 +17,25 @@ except ImportError:
     fcntl = None
 
 
+DEFAULT_LAB_AGENT_STATE = Path('~/.local/state/factory-lab-agent')
 GPU_UUID = re.compile(r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 _shared_leases = ContextVar('bluezone_shared_leases', default={})
+
+
+def installed_bluezone_lock_dir() -> str | None:
+    """Find the local Agent's provisioned lock root without creating a second lease domain."""
+    config = DEFAULT_LAB_AGENT_STATE.expanduser() / 'config.json'
+    try:
+        if not stat.S_ISREG(config.lstat().st_mode):
+            return None
+        settings = json.loads(config.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(settings, dict) or settings.get('cpu_only') is not False
+            or settings.get('target_profile') != 'bluezone-sm89'):
+        return None
+    root = settings.get('gpu_lock_dir')
+    return root if isinstance(root, str) and Path(root).is_absolute() and '\0' not in root else None
 
 
 class GpuLeaseBusy(RuntimeError):

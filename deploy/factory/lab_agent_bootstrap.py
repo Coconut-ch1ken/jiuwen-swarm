@@ -17,7 +17,7 @@ from threading import Thread
 
 from jiuwenswarm.factory import lab_http
 from jiuwenswarm.factory.file_lock import exclusive_file_lock
-from jiuwenswarm.factory.gui_wave_isolation import GPU_UUID
+from jiuwenswarm.factory.gui_wave_isolation import DEFAULT_LAB_AGENT_STATE, GPU_UUID
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ROLES = ('factory', 'lab', 'rsi')
@@ -310,7 +310,7 @@ def run_agent(state: Path, config: dict, tokens: dict[str, str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--state-dir', type=Path, default=Path('~/.local/state/factory-lab-agent'))
+    parser.add_argument('--state-dir', type=Path, default=DEFAULT_LAB_AGENT_STATE)
     parser.add_argument('--host', help='Mailbox bind address for --init (default: 127.0.0.1).')
     parser.add_argument('--port', type=int, help='Mailbox port for --init (default: 8790).')
     parser.add_argument('--connect-host', help='Address to advertise for --init when it differs from --host.')
