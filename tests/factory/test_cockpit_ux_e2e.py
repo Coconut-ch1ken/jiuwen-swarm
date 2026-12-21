@@ -1510,3 +1510,166 @@ def test_issue_477_simple_3step_optimize_my_model(browser, cockpit_client, width
         assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
     finally:
         context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_pr2_cockpit_settings_codex_and_gemini_login_flow(browser, cockpit_client, width, height):
+    """PR 2: Non-technical user opens Cockpit Settings, signs into Gemini or Codex, selects active model, and launches Factory."""
+    from playwright.sync_api import expect
+
+    if not (DIST / "index.html").is_file():
+        pytest.skip("Build the Cockpit SPA in jiuwenswarm/channels/web/frontend first")
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    pool_state = {
+        "schema": "factory.model-pool/1",
+        "providers": {
+            "codex": {
+                "provider": "codex",
+                "display_name": "Codex CLI (OpenAI / ChatGPT)",
+                "enabled": True,
+                "installed": True,
+                "cli_version": "codex-cli 0.178.0",
+                "state": "ready",
+                "auth_mode": "oauth",
+                "logged_in": True,
+                "account_hint": "ChatGPT Subscription",
+                "key_hint": None,
+                "login_attempt_id": None,
+                "auth_url": None,
+                "error": None,
+                "quota_status": "ok",
+                "models": ["gpt-6.2-sol", "gpt-5.4"],
+            },
+            "gemini": {
+                "provider": "gemini",
+                "display_name": "Gemini CLI (Google)",
+                "enabled": True,
+                "installed": True,
+                "cli_version": "0.14.0",
+                "state": "signed_out",
+                "auth_mode": "none",
+                "logged_in": False,
+                "account_hint": None,
+                "key_hint": None,
+                "login_attempt_id": None,
+                "auth_url": None,
+                "error": None,
+                "quota_status": "unknown",
+                "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+            },
+        },
+        "models": [
+            {"id": "gpt-6.2-sol", "provider": "codex", "ready": True, "state": "ready"},
+            {"id": "gpt-5.4", "provider": "codex", "ready": True, "state": "ready"},
+            {"id": "gemini-2.5-pro", "provider": "gemini", "ready": False, "state": "signed_out"},
+            {"id": "gemini-2.5-flash", "provider": "gemini", "ready": False, "state": "signed_out"},
+        ],
+        "routing": {
+            "default_provider": "codex",
+            "default_model": "gpt-6.2-sol",
+            "failover_enabled": False,
+            "role_models": {},
+            "gemini_models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+            "codex_models": ["gpt-6.2-sol", "gpt-5.4"],
+        },
+        "summary": {
+            "ready_count": 1,
+            "total_count": 2,
+            "active_default_provider": "codex",
+            "active_default_model": "gpt-6.2-sol",
+            "failover_enabled": False,
+        },
+    }
+    routing_saves = []
+
+    def serve(route):
+        req = route.request
+        path = urlsplit(req.url).path
+        if req.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []})
+            return
+        if path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+            return
+        if path == "/api/factory/cockpit/model-providers" and req.method == "GET":
+            route.fulfill(json=pool_state)
+            return
+        if path == "/api/factory/cockpit/model-providers/gemini/login" and req.method == "POST":
+            pool_state["providers"]["gemini"]["state"] = "signing_in"
+            pool_state["providers"]["gemini"]["login_attempt_id"] = "gemini-login-1"
+            pool_state["providers"]["gemini"]["auth_url"] = "https://accounts.google.com/o/oauth2/v2/auth?state=test"
+            route.fulfill(json={"ok": True, "provider": "gemini", "status": pool_state["providers"]["gemini"]})
+            return
+        if path == "/api/factory/cockpit/model-providers/gemini/complete" and req.method == "POST":
+            pool_state["providers"]["gemini"]["state"] = "ready"
+            pool_state["providers"]["gemini"]["logged_in"] = True
+            pool_state["providers"]["gemini"]["auth_mode"] = "oauth"
+            pool_state["providers"]["gemini"]["account_hint"] = "al***@example.com"
+            pool_state["providers"]["gemini"]["auth_url"] = None
+            pool_state["providers"]["gemini"]["login_attempt_id"] = None
+            pool_state["summary"]["ready_count"] = 2
+            route.fulfill(json={"ok": True, "provider": "gemini", "status": pool_state["providers"]["gemini"]})
+            return
+        if path == "/api/factory/cockpit/model-providers/gemini/test" and req.method == "POST":
+            route.fulfill(json={"ok": True, "provider": "gemini", "model": "gemini-2.5-pro", "latency_ms": 142})
+            return
+        if path == "/api/factory/cockpit/model-providers/routing" and req.method == "POST":
+            body = req.post_data_json or {}
+            routing_saves.append(body)
+            if body.get("default_provider"):
+                pool_state["routing"]["default_provider"] = body["default_provider"]
+                pool_state["summary"]["active_default_provider"] = body["default_provider"]
+            if body.get("default_model"):
+                pool_state["routing"]["default_model"] = body["default_model"]
+                pool_state["summary"]["active_default_model"] = body["default_model"]
+            route.fulfill(json={"ok": True, "routing": pool_state["routing"], "snapshot": pool_state})
+            return
+        response = cockpit_client.get(path)
+        route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        # 1) Land on Simple Mode (/optimize) -> click Settings right in topbar
+        page.goto(f"{OFFLINE_ORIGIN}/optimize", wait_until="domcontentloaded")
+        page.get_by_test_id("optimize-model-settings-btn").click()
+        expect(page.get_by_test_id("cockpit-settings-panel")).to_be_visible()
+        expect(page.get_by_test_id("provider-card-codex")).to_be_visible()
+        expect(page.get_by_test_id("provider-card-gemini")).to_be_visible()
+        expect(page.get_by_test_id("settings-active-model-line")).to_contain_text("gpt-6.2-sol")
+
+        # 2) Sign in with Google / Gemini OAuth -> finish -> auto-activates Gemini for Software Factory
+        page.get_by_test_id("provider-login-gemini").click()
+        expect(page.get_by_test_id("provider-auth-url-gemini")).to_be_visible()
+        page.get_by_test_id("provider-oauth-code-gemini").fill("http://localhost:8085/cb?code=auth-ok")
+        page.get_by_test_id("provider-complete-gemini").click()
+        expect(page.get_by_test_id("provider-badge-gemini")).to_contain_text("Connected")
+        expect(page.get_by_test_id("provider-active-pill-gemini")).to_be_visible()
+        expect(page.get_by_test_id("settings-active-model-line")).to_contain_text("gemini-2.5-pro")
+
+        # 3) Test Gemini connection -> OK banner shown
+        page.get_by_test_id("provider-test-gemini").click()
+        expect(page.get_by_test_id("provider-test-result-gemini")).to_contain_text("Connection OK")
+
+        # 4) 1-click switch back to Codex -> active model updates immediately
+        page.get_by_test_id("provider-use-codex").click()
+        expect(page.get_by_test_id("provider-active-pill-codex")).to_be_visible()
+        expect(page.get_by_test_id("settings-active-model-line")).to_contain_text("gpt-6.2-sol")
+        assert len(routing_saves) >= 2
+
+        # 5) Click Run Software Factory -> jumps cleanly to Factory intake
+        page.get_by_test_id("settings-run-factory-btn").click()
+        expect(page.get_by_test_id("factory-runs-wave-intake-prompt")).to_be_visible()
+
+        assert not page_errors and not console_errors, (page_errors, console_errors)
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    finally:
+        context.close()
+
