@@ -131,7 +131,8 @@ async def test_probe_models_supports_gemini_cli(
 
     reported = await catalog_module._probe_models("gemini", str(fake_gemini))
     assert "gemini-2.5-pro" in reported
-    assert "gemini-2.5-flash" in reported
+    assert "gemini-3.5-flash" in reported
+    assert "gemini-2.5-flash" not in reported
     assert reported["gemini-2.5-pro"] == []
 
     monkeypatch.setenv("FACTORY_GEMINI_MODELS", "gemini-2.5-pro, gemini-2.5-flash-lite")
