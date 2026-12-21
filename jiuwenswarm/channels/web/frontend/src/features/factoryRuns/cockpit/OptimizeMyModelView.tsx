@@ -3,9 +3,11 @@ import {
   ArrowRight,
   CheckCircle2,
   Cpu,
+  FolderPlus,
   MessageSquare,
   Play,
   Plug,
+  RefreshCw,
   Send,
   Settings,
   ShieldCheck,
@@ -40,6 +42,7 @@ import './cockpit.css';
 
 interface OptimizeMyModelViewProps {
   onOpenDevCockpit: () => void;
+  embedded?: boolean;
 }
 
 interface ChatTurn {
@@ -62,7 +65,7 @@ const QUICK_PROMPTS = [
   'Run a deep optimization on Granite for maximum throughput',
 ];
 
-export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewProps) {
+export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: OptimizeMyModelViewProps) {
   const { snapshot, loading, error: snapshotError, refresh } = useCockpitSnapshot();
   const [catalog, setCatalog] = useState<CockpitModelCatalogPayload | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -101,6 +104,14 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
   const [localCampaign, setLocalCampaign] = useState<ContinuousRunCampaign | null>(null);
   const [connectLabOpen, setConnectLabOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [rescanningModels, setRescanningModels] = useState(false);
+  const [registerOpen, setRegisterOpen] = useState(false);
+  const [regLabel, setRegLabel] = useState('');
+  const [regLocalPath, setRegLocalPath] = useState('');
+  const [regHfRepo, setRegHfRepo] = useState('');
+  const [regQuant, setRegQuant] = useState('');
+  const [regSubmitting, setRegSubmitting] = useState(false);
+  const [regMessage, setRegMessage] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -281,19 +292,131 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
 
   const labOnline = snapshot?.loops.lab.status === 'live';
 
+  const hardwareOptions = useMemo(() => {
+    const serverTargets = catalog?.targets ?? [];
+    if (serverTargets.length === 0) return SIMPLE_HARDWARE_OPTIONS;
+    return serverTargets.map((t) => ({
+      id: t.target_profile as HardwareProfileId,
+      label: t.label || t.target_profile,
+      shortLabel: t.short_name || t.label || t.target_profile,
+    }));
+  }, [catalog]);
+
+  const activeTargetLabel = useMemo(
+    () => hardwareOptions.find((h) => h.id === plan.targetProfile)?.shortLabel ?? plan.targetProfile,
+    [hardwareOptions, plan.targetProfile],
+  );
+
+  const dynamicQuickPrompts = useMemo(() => {
+    if (compatibleModels.length === 0) return QUICK_PROMPTS;
+    const first = compatibleModels[0];
+    const second = compatibleModels[1] ?? first;
+    return [
+      `Speed up ${first.label} on ${activeTargetLabel} without losing accuracy, I have 15 minutes`,
+      `Optimize ${second.label} on ${activeTargetLabel} with exact accuracy (45 minutes)`,
+      `Run a deep optimization on ${first.label} for maximum throughput`,
+    ];
+  }, [compatibleModels, activeTargetLabel]);
+
+  const selectedModelEntry = useMemo(
+    () => compatibleModels.find((m) => m.model_id === plan.modelId) ?? null,
+    [compatibleModels, plan.modelId],
+  );
+
+  const handleRescanModels = async () => {
+    setRescanningModels(true);
+    try {
+      const data = await cockpitApi.getModels();
+      setCatalog(data);
+      setCatalogError(null);
+      showToast(`Catalog refreshed · ${(data.models ?? []).length} model(s) registered on server`);
+    } catch {
+      setCatalogError('Unable to refresh model catalog from server.');
+    } finally {
+      setRescanningModels(false);
+    }
+  };
+
+  const handleRegisterModel = async () => {
+    const localPath = regLocalPath.trim();
+    const hfRepo = regHfRepo.trim();
+    if (!localPath && !hfRepo) {
+      setRegMessage('Enter either a server weight path (e.g. /home/tcpuser01/models/...) or a Hugging Face repo ID.');
+      return;
+    }
+    setRegSubmitting(true);
+    setRegMessage(null);
+    try {
+      const res = await cockpitApi.registerModel({
+        ...(localPath ? { local_path: localPath } : {}),
+        ...(hfRepo ? { hf_repo: hfRepo } : {}),
+        ...(regLabel.trim() ? { label: regLabel.trim() } : {}),
+        ...(regQuant.trim() ? { quant: regQuant.trim() } : {}),
+        compatible_targets: [plan.targetProfile],
+      });
+      if (!res.ok) {
+        setRegMessage(res.detail || `Registration failed (HTTP ${res.status})`);
+        return;
+      }
+      if (res.catalog) {
+        setCatalog(res.catalog);
+      } else {
+        const refreshed = await cockpitApi.getModels();
+        setCatalog(refreshed);
+      }
+      const newId = res.entry?.model_id;
+      const newLabel = res.entry?.label;
+      if (newId) {
+        setPlan((prev) => ({
+          ...prev,
+          modelId: newId,
+          modelLabel: newLabel || newId,
+        }));
+      }
+      setRegLabel('');
+      setRegLocalPath('');
+      setRegHfRepo('');
+      setRegQuant('');
+      setRegMessage(null);
+      setRegisterOpen(false);
+      showToast(`Registered ${newLabel || newId || 'model'} in server catalog`);
+    } catch (err) {
+      setRegMessage(err instanceof Error ? err.message : 'Failed to register model');
+    } finally {
+      setRegSubmitting(false);
+    }
+  };
+
+  const serverWeightsHint =
+    plan.targetProfile === 'spark-gb10'
+      ? '/home/user2/models/<model-name>/<weights>.gguf'
+      : '/home/tcpuser01/models/<model-name>/<weights>.gguf';
+
   return (
     <div
-      className="sf-cockpit"
+      className={embedded ? undefined : 'sf-cockpit'}
       data-testid="optimize-my-model-view"
-      style={{
-        minHeight: '100vh',
-        background: '#f8fafc',
-        color: '#0f172a',
-        display: 'flex',
-        flexDirection: 'column',
-      }}
+      style={
+        embedded
+          ? {
+              width: '100%',
+              color: '#0f172a',
+              display: 'flex',
+              flexDirection: 'column',
+            }
+          : {
+              minHeight: '100vh',
+              height: '100%',
+              background: '#f8fafc',
+              color: '#0f172a',
+              display: 'flex',
+              flexDirection: 'column',
+              overflowY: 'auto',
+            }
+      }
     >
-      {/* Clean User-First Header */}
+      {/* Clean User-First Header (hidden when embedded inside unified CockpitShell) */}
+      {!embedded && (
       <header
         style={{
           background: '#0f172a',
@@ -424,6 +547,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
           </button>
         </div>
       </header>
+      )}
 
       {(catalogError || snapshotError) && (
         <div
@@ -484,11 +608,12 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
           width: '100%',
           maxWidth: 1080,
           margin: '0 auto',
-          padding: '22px 20px 40px',
+          padding: embedded ? '8px 4px 40px' : '22px 20px 40px',
           display: 'flex',
           flexDirection: 'column',
           gap: 18,
           boxSizing: 'border-box',
+          ...(embedded ? {} : { flex: '1 1 auto', minHeight: 0, overflowY: 'auto' as const }),
         }}
       >
         {/* STEP 1: Conversational Intent Intake + Inline Optimization Card */}
@@ -606,7 +731,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
                 <MessageSquare size={11} aria-hidden />
                 <span>Try:</span>
               </span>
-              {QUICK_PROMPTS.map((q) => (
+              {dynamicQuickPrompts.map((q) => (
                 <button
                   key={q}
                   type="button"
@@ -685,13 +810,138 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
                     color: '#0f172a',
                   }}
                 >
-                  {SIMPLE_HARDWARE_OPTIONS.map((hw) => (
+                  {hardwareOptions.map((hw) => (
                     <option key={hw.id} value={hw.id}>
                       {hw.label}
                     </option>
                   ))}
                 </select>
               </label>
+            </div>
+
+            {/* Registered Models Status & Intuitive Add/Register Server Model Bar */}
+            <div
+              data-testid="optimize-model-registration-bar"
+              style={{
+                background: '#f8fafc',
+                border: '1px solid #e2e8f0',
+                borderRadius: 8,
+                padding: '10px 12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <div style={{ fontSize: 11.5, color: '#334155', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span>
+                    <strong>{(catalog?.models ?? []).length}</strong> model(s) registered on server
+                  </span>
+                  {selectedModelEntry && (
+                    <span className="ck-mono" style={{ color: '#059669', fontSize: 11 }}>
+                      · {selectedModelEntry.packs?.length ?? 0} pack(s)
+                      {selectedModelEntry.vram_gb ? ` · ~${selectedModelEntry.vram_gb} GB` : ''}
+                    </span>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => void handleRescanModels()}
+                    disabled={rescanningModels}
+                    data-testid="optimize-rescan-models-btn"
+                    className="ck-btn ck-btn-ghost"
+                    style={{ padding: '4px 9px', fontSize: 11 }}
+                  >
+                    <RefreshCw size={11} aria-hidden />
+                    <span>{rescanningModels ? 'Scanning…' : 'Rescan Server'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRegisterOpen((v) => !v);
+                      setRegMessage(null);
+                    }}
+                    data-testid="optimize-add-model-btn"
+                    className="ck-btn ck-btn-ghost"
+                    style={{ padding: '4px 9px', fontSize: 11 }}
+                  >
+                    <FolderPlus size={11} aria-hidden />
+                    <span>{registerOpen ? 'Close' : 'Add / Register Model'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {registerOpen && (
+                <div
+                  data-testid="optimize-register-model-panel"
+                  style={{
+                    borderTop: '1px solid #e2e8f0',
+                    paddingTop: 10,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    fontSize: 11.5,
+                  }}
+                >
+                  <div style={{ color: '#475569', lineHeight: 1.45 }}>
+                    <strong>How to add a new model:</strong> Place the downloaded GGUF weights on the server under{' '}
+                    <code className="ck-mono" style={{ background: '#e2e8f0', padding: '1px 5px', borderRadius: 4 }}>
+                      {serverWeightsHint}
+                    </code>
+                    , then enter that server path below (or enter a Hugging Face repo ID to register a download request).
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
+                    <input
+                      type="text"
+                      value={regLabel}
+                      onChange={(e) => setRegLabel(e.target.value)}
+                      placeholder="Display name (e.g. Qwen3-Coder-30B)"
+                      style={{ padding: '7px 9px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
+                    />
+                    <input
+                      type="text"
+                      value={regLocalPath}
+                      onChange={(e) => setRegLocalPath(e.target.value)}
+                      placeholder={`Server path (e.g. ${serverWeightsHint})`}
+                      data-testid="optimize-register-local-path"
+                      style={{ padding: '7px 9px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
+                    />
+                    <input
+                      type="text"
+                      value={regHfRepo}
+                      onChange={(e) => setRegHfRepo(e.target.value)}
+                      placeholder="Or HF repo ID (e.g. org/model-GGUF)"
+                      data-testid="optimize-register-hf-repo"
+                      style={{ padding: '7px 9px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
+                    />
+                    <input
+                      type="text"
+                      value={regQuant}
+                      onChange={(e) => setRegQuant(e.target.value)}
+                      placeholder="Quant (optional, e.g. Q4_K_M)"
+                      style={{ padding: '7px 9px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
+                    />
+                  </div>
+                  {regMessage && (
+                    <div role="alert" style={{ color: '#b91c1c', fontSize: 11.5, fontWeight: 600 }}>
+                      {regMessage}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                    <button
+                      type="button"
+                      disabled={regSubmitting}
+                      onClick={() => void handleRegisterModel()}
+                      data-testid="optimize-register-submit-btn"
+                      className="ck-btn ck-btn-l1"
+                      style={{ padding: '5px 12px', fontSize: 11.5 }}
+                    >
+                      {regSubmitting ? 'Registering…' : 'Register Model'}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, fontWeight: 700, color: '#0f172a' }}>

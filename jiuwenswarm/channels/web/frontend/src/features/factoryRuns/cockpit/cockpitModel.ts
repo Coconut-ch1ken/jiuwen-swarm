@@ -32,7 +32,7 @@ export function candidateDecodeLabel(candidate: CdrWaveCandidate): string {
   return candidate.evaluated ? 'Unavailable' : 'Planned';
 }
 
-export type CockpitLoopTab = 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi' | 'cc_factory' | 'track_b' | 'settings';
+export type CockpitLoopTab = 'optimize' | 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi' | 'cc_factory' | 'track_b' | 'settings';
 export type LabSubTab = 'split' | 'manager' | 'agent' | 'reports';
 export type LabQueueFilter = 'all' | 'active' | 'reported' | 'blocked';
 export type RsiSubTab = 'deck' | 'observer' | 'orchestrator' | 'iterator';

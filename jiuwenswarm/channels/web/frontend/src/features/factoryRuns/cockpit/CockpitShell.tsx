@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { FileText, Pause, Play, Plug, RefreshCw, RotateCcw, Search, Settings, SkipForward, Sparkles } from 'lucide-react';
-import { cockpitHref, optimizeHref, type CockpitLoop } from '../softwareFactoryNav';
+import { FileText, Pause, Play, Plug, RefreshCw, RotateCcw, Search, Settings, SkipForward } from 'lucide-react';
+import { cockpitHref, type CockpitLoop } from '../softwareFactoryNav';
 import { ArtifactModal } from './ArtifactModal';
 import { CcFactoryPanel, type CcFactorySubTab } from './CcFactoryPanel';
 import { CockpitKpiBar } from './CockpitKpiBar';
@@ -11,6 +11,7 @@ import { LabWorkbenchPanel } from './LabWorkbenchPanel';
 import { LineageInspectorModal } from './LineageInspectorModal';
 import { LineageRelayDrawer } from './LineageRelayDrawer';
 import { LiveBenchmarkingPage, type BenchmarkFocusDim } from './LiveBenchmarkingPage';
+import { OptimizeMyModelView } from './OptimizeMyModelView';
 import { RsiControlDeckPanel } from './RsiControlDeckPanel';
 import { ThreeLoopFlywheelCanvas } from './ThreeLoopFlywheelCanvas';
 import { ParallelRepoFactoryPanel } from './trackB/ParallelRepoFactoryPanel';
@@ -366,6 +367,7 @@ export function CockpitShell({
     badge?: string;
     alert?: boolean;
   }> = [
+    { id: 'optimize', label: 'Optimize', activeCls: 'active-factory' },
     { id: 'overview', label: 'Overview', activeCls: 'active-overview' },
     {
       id: 'benchmark',
@@ -514,18 +516,6 @@ export function CockpitShell({
             <button
               type="button"
               className="ck-sim-btn"
-              onClick={() => {
-                window.location.hash = optimizeHref();
-              }}
-              title="Switch to Simple 3-Step Optimize My Model view"
-              data-testid="cockpit-simple-mode-btn"
-            >
-              <Sparkles size={11} aria-hidden />
-              <span>Simple Mode</span>
-            </button>
-            <button
-              type="button"
-              className="ck-sim-btn"
               onClick={() => setConnectLabOpen(true)}
               title="Configure and test remote GPU Lab & model endpoint"
               data-testid="cockpit-connect-lab-btn"
@@ -579,6 +569,32 @@ export function CockpitShell({
 
       {/* ==================== TIER-2 SUB-NAVIGATION BAR (44px) ==================== */}
       <div className="ck-subbar" data-testid="cockpit-subbar">
+        {tab === 'optimize' && (
+          <>
+            <div className="ck-sub-tabs">
+              <span className="ck-sub-label">Quick Optimization:</span>
+              <span className="ck-pill ck-pill-l1">Step 1 Goal &amp; Model → Step 2 Live Progress → Step 3 Verified Speedup</span>
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
+              <span className="ck-mono" style={{ fontSize: 11, color: '#475569' }}>
+                {modelPool
+                  ? poolSummary.activeReady
+                    ? `Active LLM: ${poolSummary.activeProvider === 'gemini' ? 'Gemini' : poolSummary.activeProvider === 'codex' ? 'Codex' : poolSummary.activeProvider}`
+                    : 'Model Pool: Sign in via Settings'
+                  : 'Model Pool: Configured endpoint'}
+              </span>
+              <button
+                type="button"
+                className="ck-btn ck-btn-ghost"
+                style={{ padding: '4px 10px', fontSize: 11 }}
+                onClick={() => navigate('overview')}
+              >
+                Developer Overview →
+              </button>
+            </div>
+          </>
+        )}
+
         {tab === 'overview' && (
           <>
             <div className="ck-sub-tabs">
@@ -982,6 +998,13 @@ export function CockpitShell({
               </div>
             )}
 
+            {tab === 'optimize' && (
+              <OptimizeMyModelView
+                embedded
+                onOpenDevCockpit={() => navigate('overview')}
+              />
+            )}
+
             {tab === 'settings' && (
               <CockpitSettingsPanel
                 onBackToFactory={() => {
@@ -994,7 +1017,7 @@ export function CockpitShell({
               />
             )}
 
-            {tab !== 'track_b' && tab !== 'settings' && (tab !== 'rsi' && loading && !snapshot ? (
+            {tab !== 'track_b' && tab !== 'settings' && tab !== 'optimize' && (tab !== 'rsi' && loading && !snapshot ? (
               <div className="ck-card" style={{ textAlign: 'center', padding: 36, color: '#64748b' }}>
                 Loading unified 3-Loop Cockpit telemetry…
               </div>
