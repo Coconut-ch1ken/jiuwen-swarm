@@ -34,6 +34,8 @@ _REMEDIES = {
     'stock_binary_missing': 'Stock inference binary is missing on the worker. Check FACTORY_BLUEZONE_STOCK_BINARY.',
     'gpu_lock_unavailable': 'Worker GPU lock is busy or FACTORY_GPU_LOCK_DIR is not provisioned. Wait for active GPU runs to finish or provision locks.',
     'lab_mailbox_unavailable': 'Lab mailbox could not be reached. Check FACTORY_LAB_MAILBOX and Lab Manager status.',
+    'lab_build_failed': 'No admitted candidate built successfully. Check the Lab build receipts before retrying.',
+    'lab_pair_incomplete': 'No paired candidate measurements were returned. Check both device receipts and GPU availability.',
     'iteration_exhausted': 'Scheduler stopped with iteration_exhausted. Check the paused node and its budget.',
     'incomplete_delivery': 'Factory did not finish all requested deliveries. Check the failed batches before retrying.',
     'scheduler_replan': 'Scheduler paused for replanning. Review the revised plan and source scope before retrying.',
@@ -98,6 +100,13 @@ def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
         return diagnostic('model_file_missing', 'setup', exit_code)
     if 'already reserved' in text or 'provisioned lock' in text:
         return diagnostic('gpu_lock_unavailable', stage if stage in STAGES else 'setup', exit_code)
+    if 'no admitted candidate built successfully' in text:
+        return diagnostic('lab_build_failed', 'lab', exit_code)
+    if 'no paired candidate measurements' in text:
+        return diagnostic('lab_pair_incomplete', 'lab', exit_code)
+    if ('bluezone report collection pending' in text or 'bluezone http requires separate' in text
+            or 'factory_bluezone_lab_mailbox' in text):
+        return diagnostic('lab_mailbox_unavailable', 'lab', exit_code)
     if 'turn_failed' in text or 'quota' in text or 'insufficient_quota' in text or 'credit' in text:
         return diagnostic('model_bridge_quota_depleted', stage if stage in STAGES else 'worker', exit_code)
     if ('badrequesterror' in text or 'error code: 400' in text or 'invalid_completion_request' in text

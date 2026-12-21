@@ -299,6 +299,21 @@ def test_switches_keep_same_source_distinct_and_reach_profile(tmp_path, monkeypa
         executor._stage_build(two, *args)
 
 
+def stage_samples(tier, speed, *, token=0, short_window=False):
+    """Fixture observations with the same workload IDs and repeat counts as the native runner."""
+    short = tier == screen.SCREEN
+    data = {}
+    for w in screen.probes(lab.WORKLOADS) if short else lab.WORKLOADS:
+        if not short and w['tier'] > tier:
+            continue
+        count = 16 if short and short_window else w['n_predict']
+        sample = dict(tokens=[token] * count, text='identical', stop_type='limit', decode_tok_s=speed,
+                      server_decode_tok_s=speed, client_decode_tok_s=speed,
+                      itl_p95_ms=1, ttft_ms=2)
+        data[w['id']] = [sample] * (1 if short else tier)
+    return data
+
+
 @pytest.fixture
 def lab_run(tmp_path, monkeypatch):
     calls = []
@@ -339,19 +354,8 @@ def lab_run(tmp_path, monkeypatch):
         return sample_stage(i, gpu, tier), 10
 
     def sample_stage(i, gpu, tier):
-        short = tier == screen.SCREEN
-        data = {}
-        for w in screen.probes(lab.WORKLOADS) if short else lab.WORKLOADS:
-            if not short and w['tier'] > tier:
-                continue
-            count = 16 if short and i == 29 else w['n_predict']
-            token = int(gpu == 'right' and i in (31, 32))
-            speed = 100 + i if short else 400 - i
-            sample = dict(tokens=[token] * count, text='identical', stop_type='limit', decode_tok_s=speed,
-                          server_decode_tok_s=speed, client_decode_tok_s=speed,
-                          itl_p95_ms=1, ttft_ms=2)
-            data[w['id']] = [sample] * (1 if short else tier)
-        return data
+        speed = 100 + i if tier == screen.SCREEN else 400 - i
+        return stage_samples(tier, speed, token=int(gpu == 'right' and i in (31, 32)), short_window=i == 29)
 
     monkeypatch.setattr(lab, '_measure_on_gpu', measure)
 

@@ -109,13 +109,24 @@ def _verified_sweep(folder, handoff, board, result):
     try:
         digest = result['report_sha256']
         path = campaign_report(folder, request['campaign_id'], digest)
+        expected = digest
+        if 'lab_dispatch' in result:
+            if result['lab_dispatch']['report_sha256'] != digest:
+                return None
+            path = folder / 'managed-sweep.json'
+            if path.is_symlink() or not path.is_file():
+                return None
+            expected = result['sweep_report_sha256']
         raw = path.read_bytes()
         doc = json.loads(raw)
+        if 'lab_dispatch' in result and doc['lab_report_sha256'] != digest:
+            return None
         board_bytes = (folder / f'{folder.name}-leaderboard.json').read_bytes()
         sweep = doc['sweep']
         gpus = set(handoff['gpu_ids'])
         if (doc['schema'] != 'factory.bluezone-lab-report/1' or doc['mode'] != 'managed'
-                or hashlib.sha256(raw).hexdigest() != digest or doc['results'] != board['results']
+                or doc['wave_id'] != folder.name or hashlib.sha256(raw).hexdigest() != expected
+                or doc['results'] != board['results']
                 or doc['leaderboard_sha256'] != hashlib.sha256(board_bytes).hexdigest()
                 or doc['campaign_id'] != handoff['continuous_campaign_id'] or len(gpus) != 2
                 or sweep['wave_id'] != folder.name or sweep['resident'] is not bool(handoff.get('resident'))

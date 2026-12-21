@@ -1,6 +1,5 @@
 """Reviewer-authored checks for equivalent measured evidence and release-specific history."""
 import asyncio
-from contextlib import nullcontext
 import json
 from pathlib import Path
 import shutil
@@ -9,6 +8,7 @@ import pytest
 import yaml
 
 from test_cc_factory import intake
+from test_cc_factory_publication import managed_wave_inputs  # noqa: F401 - shared fixture
 from test_node_finalize import planned
 
 
@@ -32,10 +32,10 @@ def test_equivalent_number_representations_share_queue_attempt(tmp_path, monkeyp
     assert second.get('reused') and second['request_id'] == first['request_id'], (first, second)
 
 
-@pytest.mark.usefixtures('wave_reviewer')
+@pytest.mark.usefixtures('managed_wave_inputs')
 def test_managed_rollback_keeps_release_specific_archive(tmp_path, monkeypatch):
     from jiuwenswarm.ccv2.ccv2 import Host
-    from jiuwenswarm.factory import agent_runtime, ai_planner, cc_scorecard, gui_wave_executor as wave
+    from jiuwenswarm.factory import ai_planner, cc_scorecard, gui_wave_executor as wave
     from jiuwenswarm.factory import intent_compiler, plan_catalog, plan_select, requirements
     from jiuwenswarm.factory.store import Store
 
@@ -100,16 +100,7 @@ def test_managed_rollback_keeps_release_specific_archive(tmp_path, monkeypatch):
     old_view = cc_scorecard.compute_scorecard(history, releases={chosen: installed[chosen]},
                                                target_profile=wave.BLUEZONE)
     assert old_view['capsules'][installed[chosen]]['state'] == 'archive'
-    fixture_profile = tmp_path / 'timings.json'
-    fixture_profile.write_text(json.dumps({'top_ops': [
-        {'op': 'MUL_MAT', 'shape': [1536, 1, 1, 1], 'gpu_us_per_token': 12.0},
-    ]}))
     monkeypatch.setenv('FACTORY_BLUEZONE_ENGINE_REVISION', requirements.engine_info(task_input)['revision'])
-    monkeypatch.setattr(agent_runtime, 'runtime_problems', lambda *a, **kw: [])
-    monkeypatch.setattr(wave, '_inputs', lambda _: {'profile': fixture_profile})
-    monkeypatch.setattr(wave, '_gpu_ids', lambda: ['left', 'right'])
-    monkeypatch.setattr(wave, 'check_isolation', lambda: None)
-    monkeypatch.setattr(wave, 'gpu_locks', lambda _: nullcontext())
 
     async def compile_fixture(grounding, directory, **kwargs):
         directory.mkdir()

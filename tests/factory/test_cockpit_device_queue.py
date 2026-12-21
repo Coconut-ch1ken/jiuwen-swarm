@@ -188,7 +188,10 @@ def test_overview_distinguishes_device_queue_from_stored_requests(browser, gatew
         notice = page.get_by_test_id('factory-runs-lab-queue-unavailable')
         expect(notice).to_contain_text('last recorded status')
         page.get_by_role('button', name='Open records (2)').click()
-        expect(page.get_by_test_id('factory-runs-lab-request-queue-scroll')).to_contain_text(rid(1))
+        history = page.get_by_test_id('factory-runs-lab-request-queue-scroll')
+        request_id = history.get_by_title(f'Copy full ID: {rid(1)}', exact=True)
+        expect(request_id).to_be_visible()
+        expect(request_id).to_have_attribute('data-raw-id', rid(1))
         page.get_by_test_id('cockpit-nav-overview').click()
 
         # A usable device queue is authoritative even when the request index is inaccessible.

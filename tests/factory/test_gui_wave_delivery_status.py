@@ -1,5 +1,4 @@
 """Managed wave delivery accounting through the worker entry point, without live models or GPUs."""
-from contextlib import nullcontext
 from pathlib import Path
 import sys
 
@@ -7,39 +6,39 @@ import pytest
 import yaml
 
 from jiuwenswarm.factory import (
-    agent_runtime, ai_planner, gui_wave_executor as wave, gui_wave_lab, intent_compiler,
+    agent_runtime, ai_planner, contract as factory_contract, gui_wave_executor as executor, intent_compiler,
     lab_build, scheduler_handoff,
 )
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.store import Store
-from test_cockpit_model_catalog import _write_synthetic_gguf
+from test_bluezone_wave_dispatch import (  # noqa: F401
+    isolate_wave_notifications, lock_dir, managed_wave as paired_wave, mismatch_tier, wave,
+)
 
 
 @pytest.fixture
-def managed_wave(tmp_path, monkeypatch, wave_java):
-    campaign = 'crun-0123456789ab'
-    directory = tmp_path / wave.wave_id(campaign, 1)
-    directory.mkdir()
+def managed_wave(monkeypatch, wave_java, paired_wave):
+    (directory, inputs, gpus, rows, handoff), calls = paired_wave
+    delivery = rows[0]
+    revision = delivery['source']['base_commit']
     request, output = directory / 'wave-request.json', directory / 'wave-result.json'
-    wave.write_json(request, dict(campaign_id=campaign, wave_id=directory.name, iteration=1,
-                                  target_profile=wave.BLUEZONE, prompt='Improve decode',
-                                  dimension_shape='4x2x2', deliveries_per_run=16))
+    executor.write_json(request, dict(campaign_id=handoff['continuous_campaign_id'], wave_id=directory.name,
+                                      iteration=1, target_profile=executor.BLUEZONE, prompt='Improve decode',
+                                      dimension_shape='4x2x2', deliveries_per_run=16))
     monkeypatch.setattr(sys, 'argv', ['worker', str(request), str(output)])
-    monkeypatch.setattr(wave.tla_check, 'MAX_PARALLEL', 4)
-    monkeypatch.setenv('FACTORY_ACTOR_MODEL', wave.ACTOR_MODEL)
-    monkeypatch.setenv('FACTORY_BLUEZONE_ENGINE_REVISION', '1' * 40)
+    monkeypatch.setattr(executor.tla_check, 'MAX_PARALLEL', 4)
+    monkeypatch.setenv('FACTORY_ACTOR_MODEL', executor.ACTOR_MODEL)
+    monkeypatch.setenv('FACTORY_BLUEZONE_ENGINE_REVISION', revision)
     for key in ('SOURCE_MIRROR_DIR', 'BLUEZONE_FAST_SCREEN', 'BLUEZONE_RESIDENT', 'CAMPAIGN_PROFILE_GAPS'):
         monkeypatch.delenv(f'FACTORY_{key}', raising=False)
-    profile = tmp_path / 'profile.json'
-    wave.write_json(profile, {'top_ops': [dict(op='MUL_MAT', shape=[1536, 1, 1, 1], gpu_us_per_token=12)]})
-    model = _write_synthetic_gguf(tmp_path / 'granite.gguf', arch='granite', name='Granite', file_type=10)
+    profile = {'top_ops': [dict(op='MUL_MAT', shape=[1536, 1, 1, 1], gpu_us_per_token=12)]}
+    executor.write_json(inputs['profile'], profile)
     monkeypatch.setattr(agent_runtime, 'runtime_problems', lambda *args, **kwargs: [])
-    monkeypatch.setattr(wave, '_inputs', lambda root, spec: dict(profile=profile, model=model, cuda=tmp_path))
-    monkeypatch.setattr(wave, '_gpu_ids', lambda: ['left', 'right'])
-    monkeypatch.setattr(wave, 'check_isolation', lambda: None)
-    monkeypatch.setattr(wave, 'gpu_locks', lambda gpus: nullcontext())
+    monkeypatch.setattr(executor, '_inputs', lambda root, spec: inputs)
+    monkeypatch.setattr(executor, '_gpu_ids', lambda: gpus)
+    monkeypatch.setattr(executor, 'check_isolation', lambda: None)
     contract = Path(__file__).with_name('fixtures') / 'bluezone-stock-contract.yaml'
-    planned, measured = [], []
+    planned = []
     contracts = {}
 
     async def compile_intent(grounding, folder, *, delivery_count, docs, **kwargs):
@@ -51,6 +50,7 @@ def managed_wave(tmp_path, monkeypatch, wave_java):
         }}
         document = yaml.safe_load(contract.read_text())
         document['contract']['id'] = grounding['task_id']
+        document['subject']['engine']['revision'] = revision
         document['delivery'].update(min_deliveries=delivery_count, max_deliveries=delivery_count)
         (folder / 'contract.yaml').write_text(yaml.safe_dump(document))
         return {'state': 'succeeded'}
@@ -58,31 +58,28 @@ def managed_wave(tmp_path, monkeypatch, wave_java):
     async def synthesize(task, folder, **kwargs):
         planned.append(folder.name)
         folder.mkdir()
-        wave.write_json(folder / 'selection.json', {})
+        executor.write_json(folder / 'selection.json', {})
         return {'state': 'succeeded'}
 
     def admit(graph, home, *, task_id, source_intent_id, **kwargs):
         with Store(home) as store:
             store.create_task(dict(task_id=task_id, contract_id=source_intent_id, objective='Improve decode',
-                                   source=dict(pre_integration_commit='1' * 40)))
+                                   source=dict(pre_integration_commit=revision)))
         return dict(task_id=task_id, run_id=graph.parent.name)
 
-    def benchmark(root, inputs, gpus, contenders, *args, **kwargs):
-        measured.extend(contenders)
-        pair = [dict(gpu=gpu, parity=True, decode_tok_s=20, vram_peak_mib=10, ttft_p95_ms=12, itl_p95_ms=4)
-                for gpu in gpus]
-        return [dict(id=row['id'], stage1_ok=True, parity=True, decode_tok_s=20,
-                     gpu_results=dict(tier1=pair, tier2=pair)) for row in contenders]
+    load_for_task = factory_contract.load_for_task
+
+    def load_contract(task, requested_id):
+        # Only Intent inputs are fixtures. The Lab Manager verifies its own sealed contract.
+        if requested_id in contracts:
+            return contracts[requested_id]
+        return load_for_task(task, requested_id)
 
     monkeypatch.setattr(intent_compiler, 'compile_intent', compile_intent)
     monkeypatch.setattr(ai_planner, 'synthesize', synthesize)
     monkeypatch.setattr(scheduler_handoff, 'ingest_graph_for_scheduler', admit)
-    monkeypatch.setattr('jiuwenswarm.factory.contract.load_for_task', lambda task, cid: contracts[cid])
-    monkeypatch.setattr(wave, '_prebuild_shared_sources', lambda *args, **kwargs: {})
-    monkeypatch.setattr(wave, '_stage_build', lambda row, *args, **kwargs: (
-        dict(executable_sha256=row['bundle_sha256'], runtime_libraries={}), row['bundle']))
-    monkeypatch.setattr(gui_wave_lab, 'benchmark', benchmark)
-    monkeypatch.setattr(wave, '_retain_winner_source', lambda *args: '2' * 40)
+    monkeypatch.setattr(factory_contract, 'load_for_task', load_contract)
+    monkeypatch.setattr(executor, '_retain_winner_source', lambda *args: '2' * 40)
 
     def run(batch=None, *, outcome='delivered', count=4, active=False):
         scheduled = []
@@ -99,22 +96,27 @@ def managed_wave(tmp_path, monkeypatch, wave_java):
         def deliveries(store, task_id, *, scorecard):
             number = scheduled.index(task_id) + 1
             size = count if number == batch else 4
-            return [dict(source=dict(base_commit='1' * 40, head_tree=f'{number * 4 + i:040x}'),
-                         runtime={}, arm='candidate', node_id=f'deliver-{i}', package_id=f'pkg-{number}-{i}',
-                         bundle=contract, bundle_sha256=lab_build.sha256_file(contract)) for i in range(size)]
+            # One admitted source, with a distinct runtime for every delivery.
+            first = (number - 1) * 4 + 1
+            return [dict(delivery, arm=f'arm-{i}', node_id=f'deliver-{i}', package_id=f'pkg-{i}',
+                         custody_id=f'custody-{i}', runtime={'launch': {'--batch-size': str(i)}})
+                    for i in range(first, first + size)]
 
         monkeypatch.setattr(Controller, 'run', schedule)
-        monkeypatch.setattr(wave, '_delivery_sources', deliveries)
-        code = wave.main()
-        result = wave.read_object(output)
+        monkeypatch.setattr(executor, '_delivery_sources', deliveries)
+        code = executor.main()
+        result = executor.read_object(output)
         assert len(planned) == 4
         assert len(scheduled) == (batch if outcome == 'paused' else 4)
         if batch is not None:
             assert result['status'] == 'failed' and result['error'] and code == 1
-            assert 'winner' not in result and not measured
+            assert 'winner' not in result and not calls
             assert not (directory / 'builds').exists()
         else:
-            assert code == 0 and len(measured) == 16
+            assert code == 0 and calls.count('build') == 1
+            for gpu in gpus:
+                assert {c[2] for c in calls if c[:2] == (gpu, 1)} == {'stock', *map(str, range(1, 17))}
+            assert result['lab_dispatch']['report_sha256'] == lab_build.sha256_file(directory / 'lab-report.json')
         assert result['requested_deliveries'] == 16
         return result
 

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from jiuwenswarm.factory import gui_wave_executor as executor, lab_build
+from jiuwenswarm.factory import gui_wave_executor as executor, lab_build, perf_predictor
 from jiuwenswarm.factory.cockpit_adapters import FactoryLoopAdapter
 
 
@@ -46,7 +46,13 @@ def test_completed_wave_writes_cdr_artifacts_readable_by_cockpit(tmp_path, exist
     assert [report['funnel'][key] for key in ('after_traits', 'after_ledger', 'selected_top_k')] == [2, 2, 2]
     assert report['effectiveness']['measured_count'] == 2
     rows = report['matrix']
-    assert rows[1]['predicted_tok_s'] > rows[0]['predicted_tok_s'] > 0
+    # Verify each arm uses its runtime. The relative speeds depend on the current calibration.
+    expected = [perf_predictor.predict_candidate(
+        {'quant_family': spec['weight_quant']}, target_profile=spec['target_profile'],
+        speculative_k=k, speculative_al=acceptance,
+    )['predicted_decode_tok_s'] for k, acceptance in ((1, 1.0), (4, 1.55))]
+    assert min(expected) > 0 and expected[0] != expected[1]
+    assert [row['predicted_tok_s'] for row in rows] == expected
     assert [row['actual_tok_s'] for row in rows] == [247.5, 212]
     assert rows[1]['actual_tier'] == 'screen'
     assert report['heatmap']['cells'][0]['actual_tok_s'] == 247.5

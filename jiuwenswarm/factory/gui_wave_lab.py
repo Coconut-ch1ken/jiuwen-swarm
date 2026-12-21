@@ -327,33 +327,53 @@ def validate_fresh_samples(samples, tier, peak, budget):
                 raise ValueError(f'Bluezone Tier-{tier} device receipt has invalid native samples for {workload}')
 
 
+class GpuLeaseWait:
+    """Share the physical GPU retry budget between queued and direct Lab entry."""
+
+    def __init__(self, on_stage):
+        self.on_stage = on_stage
+        self.waiting = False
+        self.deadline = None
+        self.delay = 0.25
+
+    def queued(self):
+        if not self.waiting and self.on_stage is not None:
+            self.on_stage('lab_queued')
+        self.waiting = True
+
+    def retry(self, busy):
+        if self.deadline is None:
+            self.deadline = time.monotonic() + 60
+        self.queued()
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise busy
+        # A lock can clear during the last sleep. Attempt acquisition once more on wake.
+        time.sleep(min(self.delay, remaining))
+        self.delay = min(self.delay * 2, 2)
+
+    def finish(self):
+        if self.waiting and self.on_stage is not None:
+            self.on_stage('lab')
+        self.waiting = False
+        self.deadline = None
+        self.delay = 0.25
+
+
 @contextmanager
 def _lab_gpu_locks(gpus, on_stage):
     """Retry only acquisition of the full pair, never the measurement body."""
-    deadline = None
-    delay = 0.25
+    wait = GpuLeaseWait(on_stage)
     with ExitStack() as leases:
         try:
             while True:
                 try:
                     leases.enter_context(gpu_locks(gpus))
                     break
-                except GpuLeaseBusy:
-                    # gpu_locks has already closed any partially acquired leases.
-                    if deadline is None:
-                        deadline = time.monotonic() + 60
-                        if on_stage is not None:
-                            on_stage('lab_queued')
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise
-                    time.sleep(min(delay, remaining))
-                    if time.monotonic() >= deadline:
-                        raise
-                    delay = min(delay * 2, 2)
+                except GpuLeaseBusy as busy:
+                    wait.retry(busy)
         finally:
-            if deadline is not None and on_stage is not None:
-                on_stage('lab')
+            wait.finish()
         yield
 
 
@@ -404,7 +424,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
 
     def measure_pair(pool, candidate, tier, control=None):
         binary = candidate['binary']
-        if (release or fresh or managed_runtime) and sha256_file(binary) != candidate['executable_sha256']:
+        if sha256_file(binary) != candidate['executable_sha256']:
             raise ValueError('Lab executable differs from the admitted build')
         runtime = candidate.get('runtime', {})
         if fresh:
@@ -497,7 +517,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                             executable_sha256=candidate['executable_sha256'], input_sha256=pins,
                             wave_id=directory.name, delivery=candidate.get('measurement_delivery'),
                             runtime_libraries=libraries, loaded_runtime_libraries=loaded)
-        if managed_runtime:
+        if not (release or fresh):
             if sha256_file(binary) != candidate['executable_sha256']:
                 raise ValueError('Bluezone executable changed during measurement')
             measured.update(id=candidate['id'], tier=tier, wave_id=directory.name, input_sha256=pins,
@@ -506,9 +526,8 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
         write_json(evidence / f'{prefix}.json', measured)
         return rows, samples
 
-    stock = {'id': 'stock-' + quant.lower().replace('_', '-'), 'binary': inputs['stock']}
-    if release or fresh or managed_runtime:
-        stock['executable_sha256'] = pins['stock']
+    stock = {'id': 'stock-' + quant.lower().replace('_', '-'), 'binary': inputs['stock'],
+             'executable_sha256': pins['stock']}
     if fresh:
         stock['runtime_libraries'] = fresh['stock']['runtime_libraries']
     candidates = {row['id']: row for row in contenders}
@@ -608,7 +627,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 result['status'] = 'certified' if result['parity'] else 'validation_failed'
             screens[name] = result
         results = [*screens.values(), *(row for row in results if row.get('role') == 'baseline')]
-    if (release or fresh or managed_runtime) and any(sha256_file(inputs[name]) != digest for name, digest in pins.items()):
+    if any(sha256_file(inputs[name]) != digest for name, digest in pins.items()):
         raise ValueError('Wave model or stock executable changed during measurement')
     if fresh and cuda_library_manifest(inputs['cuda']) != cuda_libraries:
         raise ValueError('Bluezone CUDA runtime libraries changed during measurement')

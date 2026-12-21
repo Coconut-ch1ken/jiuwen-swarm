@@ -17,6 +17,20 @@ STOCK_CONTRACT = Path(__file__).with_name('fixtures') / 'bluezone-stock-contract
 PREFIX_CACHE = 'memory.build_prefix_state_cache'
 
 
+@pytest.fixture
+def managed_wave_inputs(tmp_path, monkeypatch, wave_reviewer, bluezone_q2_model):
+    from jiuwenswarm.factory import agent_runtime, gui_wave_executor as wave
+
+    profile = tmp_path / 'profile.json'
+    profile.write_text(json.dumps({'top_ops': [{'op': 'MUL_MAT', 'shape': [1536, 1, 1, 1],
+                                                'gpu_us_per_token': 12.0}]}))
+    monkeypatch.setattr(agent_runtime, 'runtime_problems', lambda *a, **kw: [])
+    monkeypatch.setattr(wave, '_inputs', lambda _, *, spec: {'profile': profile, 'model': bluezone_q2_model})
+    monkeypatch.setattr(wave, '_gpu_ids', lambda: ['left', 'right'])
+    monkeypatch.setattr(wave, 'check_isolation', lambda: None)
+    monkeypatch.setattr(wave, 'gpu_locks', lambda _: nullcontext())
+
+
 def prefix_plan(*, hints=()):
     return dict(format='factory.plan-ir/1', steps=[
         dict(id='inspect_engine', kind='inspect', objective='Inspect the pinned engine.',
@@ -34,11 +48,11 @@ def scheduler_call(store, task_id, node, action, **inputs):
 
 
 @pytest.mark.parametrize('installed_kind', ['absent', 'same', 'two_copies', 'unrelated_duplicate', 'competing'])
-@pytest.mark.usefixtures('wave_reviewer')
+@pytest.mark.usefixtures('managed_wave_inputs')
 def test_campaign_planner_and_scheduler_preserve_qualified_pin(tmp_path, monkeypatch, planned, intake, installed_kind):
     from jiuwenswarm.ccv2.ccv2 import Host
     from jiuwenswarm.factory import (
-        agent_runtime, ai_planner, cc_factory, gui_wave_executor as wave, intent_compiler,
+        ai_planner, cc_factory, gui_wave_executor as wave, intent_compiler,
         node_contract, plan_catalog, profile_gaps, requirements, scheduler, scheduler_actions,
         scheduler_brief, scheduler_direct, scheduler_handoff,
     )
@@ -107,14 +121,6 @@ def test_campaign_planner_and_scheduler_preserve_qualified_pin(tmp_path, monkeyp
             shutil.copytree(prefix_component.parents[2], installed_root / 'second-prefix')
 
     monkeypatch.setenv('FACTORY_BLUEZONE_ENGINE_REVISION', revision)
-    profile = tmp_path / 'profile.json'
-    profile.write_text(json.dumps({'top_ops': [{'op': 'MUL_MAT', 'shape': [1536, 1, 1, 1],
-                                                'gpu_us_per_token': 12.0}]}))
-    monkeypatch.setattr(agent_runtime, 'runtime_problems', lambda *a, **kw: [])
-    monkeypatch.setattr(wave, '_inputs', lambda _: {'profile': profile})
-    monkeypatch.setattr(wave, '_gpu_ids', lambda: ['left', 'right'])
-    monkeypatch.setattr(wave, 'check_isolation', lambda: None)
-    monkeypatch.setattr(wave, 'gpu_locks', lambda _: nullcontext())
 
     async def compile_fixture(grounding, output, **kwargs):
         doc = requirements.load(STOCK_CONTRACT)

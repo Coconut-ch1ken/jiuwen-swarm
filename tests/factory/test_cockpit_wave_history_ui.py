@@ -96,8 +96,12 @@ def test_attempts_stay_with_the_original_campaign_and_preserve_live_controls(tmp
         expect(rows.filter(has_text='attempt-input001')).to_contain_text('Last state · succeeded')
         expect(rows.get_by_text('No verified wave result', exact=True)).to_have_count(5)
         expect(rows.get_by_text('Failed', exact=True)).to_have_count(2)
-        for detail in ('Abandoned', 'No verified wave result', 'Exit code 23', 'Error ID worker_exited'):
-            expect(groups.filter(has_text=past)).to_contain_text(detail)
+        recorded = groups.filter(has_text=past)
+        for detail in ('Abandoned', 'No verified wave result', 'Exit code 23'):
+            expect(recorded).to_contain_text(detail)
+        error_id = recorded.get_by_title('Copy full ID: worker_exited', exact=True)
+        expect(error_id).to_be_visible()
+        expect(error_id).to_have_attribute('data-raw-id', 'worker_exited')
         expect(page.get_by_test_id('continuous-run-progress-banner')).to_contain_text(active)
         expect(page.get_by_test_id('continuous-run-stop-after-current')).to_have_count(0)
         expect(page.get_by_test_id('factory-runs-continuous-run-submit')).to_be_disabled()
