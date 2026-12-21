@@ -4,14 +4,11 @@ import {
   CheckCircle2,
   Cpu,
   FolderPlus,
-  MessageSquare,
   Play,
   Plug,
   RefreshCw,
-  Send,
   Settings,
   ShieldCheck,
-  Sparkles,
   Square,
   Zap,
 } from 'lucide-react';
@@ -31,8 +28,6 @@ import {
   deriveSimpleProgressState,
   extractBestSimpleResult,
   extractRecentSimpleImprovements,
-  parseOptimizeChatMessage,
-  type ClarificationChoice,
   type SimpleBudgetPresetId,
   type SimpleOptimizationPlan,
 } from './optimizeModel';
@@ -43,13 +38,6 @@ import './cockpit.css';
 interface OptimizeMyModelViewProps {
   onOpenDevCockpit: () => void;
   embedded?: boolean;
-}
-
-interface ChatTurn {
-  id: string;
-  role: 'user' | 'assistant';
-  text: string;
-  choices?: ClarificationChoice[];
 }
 
 const PROGRESS_STEPS = [
@@ -87,15 +75,6 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
 
   const poolSummary = useMemo(() => activePoolSummary(modelPool), [modelPool]);
   const [modelInitialized, setModelInitialized] = useState(false);
-
-  const [chatInput, setChatInput] = useState('');
-  const [chatTurns, setChatTurns] = useState<ChatTurn[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      text: 'Tell me which model you want to speed up and how much time you have — or start right away with the recommended setup below.',
-    },
-  ]);
 
   const [submitting, setSubmitting] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -174,35 +153,6 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
     () => extractRecentSimpleImprovements(snapshot, plan.targetProfile, 4),
     [snapshot, plan.targetProfile],
   );
-
-  const handleChatSend = (overrideText?: string) => {
-    const text = (overrideText ?? chatInput).trim();
-    if (!text) return;
-    const parsed = parseOptimizeChatMessage(text, catalog?.models ?? [], plan);
-    setPlan(parsed.plan);
-    setChatTurns((prev) => [
-      ...prev,
-      { id: `u-${Date.now()}`, role: 'user', text },
-      {
-        id: `a-${Date.now() + 1}`,
-        role: 'assistant',
-        text: parsed.assistantReply,
-        choices: parsed.needsClarification ? parsed.clarificationChoices : undefined,
-      },
-    ]);
-    if (!overrideText) setChatInput('');
-    setLaunchError(null);
-  };
-
-  const handlePickClarification = (choice: ClarificationChoice) => {
-    setPlan((prev) => ({ ...prev, ...choice.patch }));
-    setChatTurns((prev) => [
-      ...prev,
-      { id: `u-c-${Date.now()}`, role: 'user', text: choice.label },
-      { id: `a-c-${Date.now() + 1}`, role: 'assistant', text: choice.replySummary },
-    ]);
-    setLaunchError(null);
-  };
 
   const handleChangeTarget = (nextTarget: HardwareProfileId) => {
     const nextDefault = defaultSimplePlan(catalog?.models ?? [], nextTarget);
@@ -616,140 +566,22 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
           ...(embedded ? {} : { flex: '1 1 auto', minHeight: 0, overflowY: 'auto' as const }),
         }}
       >
-        {/* STEP 1: Conversational Intent Intake + Inline Optimization Card */}
+        {/* STEP 1: Direct Optimization Setup */}
         <section
           className="ck-card"
           data-testid="optimize-step-1"
-          style={{ padding: 20, borderTop: '3px solid #2563eb', display: 'flex', flexDirection: 'column', gap: 14 }}
+          style={{ padding: 18, borderTop: '3px solid #2563eb', display: 'flex', flexDirection: 'column', gap: 12 }}
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span className="ck-pill ck-pill-l1" style={{ fontWeight: 800 }}>STEP 1</span>
               <h1 style={{ margin: 0, fontSize: 16, fontWeight: 800, color: '#0f172a' }}>
-                Describe Your Goal &amp; Pick Model
+                Pick Model &amp; Describe Your Goal
               </h1>
             </div>
             <span style={{ fontSize: 11.5, color: '#64748b' }}>
-              Chat naturally or adjust the card directly — exact accuracy is preserved automatically.
+              Starts from the pinned engine baseline (llama.cpp) or carries over the best certified winner · exact parity guarded.
             </span>
-          </div>
-
-          {/* Chat-Driven Intent Compiler Thread */}
-          <div
-            data-testid="optimize-chat-thread"
-            style={{
-              background: '#f8fafc',
-              border: '1px solid #e2e8f0',
-              borderRadius: 10,
-              padding: 12,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-              maxHeight: 220,
-              overflowY: 'auto',
-            }}
-          >
-            {chatTurns.map((turn) => (
-              <div
-                key={turn.id}
-                style={{
-                  alignSelf: turn.role === 'user' ? 'flex-end' : 'flex-start',
-                  maxWidth: '88%',
-                  background: turn.role === 'user' ? '#2563eb' : '#ffffff',
-                  color: turn.role === 'user' ? '#ffffff' : '#0f172a',
-                  border: turn.role === 'user' ? 'none' : '1px solid #e2e8f0',
-                  borderRadius: 10,
-                  padding: '8px 12px',
-                  fontSize: 12.2,
-                  lineHeight: 1.45,
-                }}
-              >
-                {turn.role === 'assistant' && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 10.5, fontWeight: 700, color: '#2563eb', marginBottom: 3 }}>
-                    <Sparkles size={11} aria-hidden />
-                    <span>Intent Assistant</span>
-                  </div>
-                )}
-                <div>{turn.text}</div>
-                {turn.choices && turn.choices.length > 0 && (
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }} data-testid="optimize-clarification-choices">
-                    {turn.choices.map((choice) => (
-                      <button
-                        key={choice.label}
-                        type="button"
-                        onClick={() => handlePickClarification(choice)}
-                        className="ck-btn ck-btn-l1"
-                        style={{ padding: '4px 10px', fontSize: 11 }}
-                      >
-                        {choice.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-
-          {/* Chat Composer + Quick Prompts */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input
-                type="text"
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleChatSend();
-                  }
-                }}
-                placeholder="e.g. Speed up Granite on Bluezone without losing accuracy, I have 15 minutes"
-                data-testid="optimize-chat-input"
-                style={{
-                  flex: 1,
-                  padding: '9px 12px',
-                  borderRadius: 8,
-                  border: '1px solid #cbd5e1',
-                  fontSize: 12.5,
-                  color: '#0f172a',
-                  background: '#fff',
-                }}
-              />
-              <button
-                type="button"
-                className="ck-btn ck-btn-ghost"
-                onClick={() => handleChatSend()}
-                data-testid="optimize-chat-send-btn"
-                style={{ padding: '8px 14px', fontSize: 12, whiteSpace: 'nowrap' }}
-              >
-                <Send size={12} aria-hidden />
-                <span>Update Plan</span>
-              </button>
-            </div>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-              <span style={{ fontSize: 11, color: '#64748b', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <MessageSquare size={11} aria-hidden />
-                <span>Try:</span>
-              </span>
-              {dynamicQuickPrompts.map((q) => (
-                <button
-                  key={q}
-                  type="button"
-                  onClick={() => handleChatSend(q)}
-                  style={{
-                    border: '1px solid #e2e8f0',
-                    background: '#fff',
-                    color: '#334155',
-                    borderRadius: 999,
-                    padding: '3px 10px',
-                    fontSize: 11,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {q}
-                </button>
-              ))}
-            </div>
           </div>
 
           {/* Inline Human-Readable Optimization Card */}
@@ -962,6 +794,27 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                 }}
               />
             </label>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span style={{ fontSize: 11, color: '#64748b' }}>Quick fill:</span>
+              {dynamicQuickPrompts.map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => setPlan((prev) => ({ ...prev, goal: q }))}
+                  style={{
+                    border: '1px solid #e2e8f0',
+                    background: '#f8fafc',
+                    color: '#334155',
+                    borderRadius: 999,
+                    padding: '3px 10px',
+                    fontSize: 11,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
