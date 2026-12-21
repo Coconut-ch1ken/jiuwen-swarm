@@ -10,6 +10,9 @@ SECRET_PATTERNS = [
     re.compile(rb'(?<![\w.+-])[A-Za-z0-9_+.-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}(?![\w.-])'),
     re.compile(rb'''(?ix)(?:access_token|refresh_token|id_token|api_key|password|secret|(?<!per_)token)["']?\s*[:=]\s*["']?(?![0-9.]+(?:[^A-Za-z0-9_./+-]|$))[A-Za-z0-9_./+-]{16,}'''),
     re.compile(rb'(?i)(?:state|code|code_challenge)=[A-Za-z0-9_%-]{12,}'),
+    re.compile(rb'AIza[0-9A-Za-z_-]{35}'),
+    re.compile(rb'ya29\.[A-Za-z0-9._-]{16,}'),
+    re.compile(rb'1//[A-Za-z0-9_-]{16,}'),
 ]
 # Exact necessary conditions for each pattern above, in the same order. A
 # pattern can only match when its guard holds, and '<redacted>' cannot create a
@@ -24,6 +27,9 @@ _GUARDS = (
     lambda data, lower: b'@' in data,
     lambda data, lower: _TOKEN_LOWER.search(lower) is not None,
     lambda data, lower: b'state=' in lower or b'code=' in lower or b'code_challenge=' in lower,
+    lambda data, lower: b'AIza' in data,
+    lambda data, lower: b'ya29.' in data,
+    lambda data, lower: b'1//' in data,
 )
 CREDENTIAL_KEY = re.compile(r'(?i)(?:^|_)(access_token|refresh_token|id_token|api_key|authorization|password|secret|auth_json|private_key|credential)$')
 
