@@ -91,9 +91,13 @@ class PlannerRuntimeError(ValueError):
         self.code = code
 
 
-def _tlc_command(java, jar, directory, cfg_name, module, *, workers):
-    return [java, '-Xmx4g', '-XX:+UseParallelGC', '-cp', str(jar), 'tlc2.TLC', '-workers', workers, '-cleanup',
-            '-metadir', str(directory / ('states-' + cfg_name)), '-config', cfg_name + '.cfg', module]
+def _tlc_command(java, jar, directory, cfg_name, module, *, workers, tmpdir=None):
+    cmd = [java, '-Xmx4g', '-XX:+UseParallelGC']
+    if tmpdir is not None:
+        cmd.append(f'-Djava.io.tmpdir={tmpdir}')
+    cmd.extend(['-cp', str(jar), 'tlc2.TLC', '-workers', workers, '-cleanup',
+                '-metadir', str(directory / ('states-' + cfg_name)), '-config', cfg_name + '.cfg', module])
+    return cmd
 
 
 def _check_java(java, **options):
@@ -129,7 +133,9 @@ def preflight(env):
             (directory / 'Probe.tla').write_text(
                 "---- MODULE Probe ----\nVARIABLE x\nInit == x = TRUE\nNext == x' = x\n====\n", encoding='utf-8')
             (directory / 'Probe.cfg').write_text('INIT Init\nNEXT Next\n', encoding='utf-8')
-            command = _tlc_command(java, jar, directory, 'Probe', 'Probe.tla', workers='1')
+            jvm_tmp = directory / 'jvm-tmp'
+            jvm_tmp.mkdir(parents=True, exist_ok=True)
+            command = _tlc_command(java, jar, directory, 'Probe', 'Probe.tla', workers='1', tmpdir=jvm_tmp)
             result = subprocess.run(command, **options)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         raise error from None
@@ -344,10 +350,11 @@ def run_tlc(directory, cfg_name, *, module='Plan.tla', timeout=None):
     effective_timeout = TIMEOUT_S if timeout is None else timeout
     metadir = Path(directory) / ('states-' + cfg_name)
     try:
-        result = subprocess.run(
-            _tlc_command(java, jar, directory, cfg_name, module, workers='auto'),
-            cwd=directory, capture_output=True, text=True, timeout=effective_timeout, check=False)
-        output, timed_out = result.stdout + result.stderr, False
+        with tempfile.TemporaryDirectory(prefix='factory-tlc-tmp-') as jvm_tmp:
+            result = subprocess.run(
+                _tlc_command(java, jar, directory, cfg_name, module, workers='auto', tmpdir=jvm_tmp),
+                cwd=directory, capture_output=True, text=True, timeout=effective_timeout, check=False)
+            output, timed_out = result.stdout + result.stderr, False
     except subprocess.TimeoutExpired as exc:
         parts = [p.decode('utf-8', 'replace') if isinstance(p, bytes) else (p or '') for p in (exc.stdout, exc.stderr)]
         output, timed_out = ''.join(parts), True

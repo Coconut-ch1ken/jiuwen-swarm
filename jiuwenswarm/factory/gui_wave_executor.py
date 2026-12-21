@@ -261,7 +261,7 @@ def _managed_report(directory, campaign_id, handoff, board, result, wave_seconds
     write_json(directory / 'wave-result.json', result)
 
 
-def _worker_environment(*, fresh=False, release=False):
+def _worker_environment(*, fresh=False, release=False, model_snapshot=None):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     # Managed waves use the operator's actor. Only release waves pin the model.
     if not fresh and (release or not env.get('FACTORY_ACTOR_MODEL', '').strip()):
@@ -272,7 +272,15 @@ def _worker_environment(*, fresh=False, release=False):
     env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
     env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
     if not (fresh or release):
-        env.update(_pool_routing_model_overrides())
+        if isinstance(model_snapshot, dict) and isinstance(model_snapshot.get('env'), dict):
+            frozen_env = {
+                str(k): str(v).strip()
+                for k, v in model_snapshot['env'].items()
+                if str(k).startswith('FACTORY_') and str(k).endswith('_MODEL') and str(v or '').strip()
+            }
+            env.update(frozen_env)
+        else:
+            env.update(_pool_routing_model_overrides())
     return env
 
 
@@ -282,7 +290,7 @@ class WaveExecutor:
             'FACTORY_CONTINUOUS_RUN_ROOT', DEFAULT_ROOT,
         )
         self._process_lock = threading.Lock()
-        self._process = None
+        self._processes: set[subprocess.Popen] = set()
         self._closed = False
 
     @staticmethod
@@ -309,8 +317,8 @@ class WaveExecutor:
     def close(self):
         with self._process_lock:
             self._closed = True
-            if self._process is not None:
-                self._terminate(self._process)
+            for proc in list(self._processes):
+                self._terminate(proc)
 
     def reviewer_blocker(self):
         configured = os.environ.get('FACTORY_CONTINUOUS_RUN_EXECUTOR', '').strip().lower()
@@ -380,7 +388,11 @@ class WaveExecutor:
             original = owner.read()
             stack.enter_context(self._publish_fresh_result(directory, fresh, identity))
             release = spec.get('release_gate')
-            env = _worker_environment(fresh=fresh, release=bool(release))
+            env = _worker_environment(
+                fresh=fresh,
+                release=bool(release),
+                model_snapshot=spec.get('model_snapshot') or campaign.get('model_snapshot'),
+            )
             # A worker in its own session may outlive Cockpit. Keep both the lab and
             # the specific attempt leased until the last owner exits.
             launch = {'pass_fds': (lock.fileno(), owner.fileno())}
@@ -397,7 +409,7 @@ class WaveExecutor:
                         [*command, str(request), str(outcome)], env=env, start_new_session=True,
                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **launch,
                     )
-                    self._process = child
+                    self._processes.add(child)
                 timed_out = False
                 try:
                     code = child.wait(timeout=timeout)
@@ -408,7 +420,7 @@ class WaveExecutor:
                 finally:
                     self._terminate(child)
                     with self._process_lock:
-                        self._process = None
+                        self._processes.discard(child)
                     if timed_out or child.returncode:
                         try:
                             # A normal error exit can leave a published report awaiting collection.

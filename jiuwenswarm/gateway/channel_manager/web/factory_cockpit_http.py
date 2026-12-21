@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -368,14 +369,47 @@ class FactoryCockpitService:
         except (ValueError, lab_mailbox.MailboxError) as exc:
             raise HTTPException(400, public_cockpit_value(str(exc), extra_secrets=self._secrets())) from None
 
+    @staticmethod
+    def _is_safe_user_label(value: Any) -> bool:
+        if not isinstance(value, str) or not value or len(value) > 160:
+            return False
+        if not re.fullmatch(r'[A-Za-z0-9._@+\- ]{1,160}', value):
+            return False
+        lower = value.lower()
+        return not (
+            'sk-' in lower
+            or 'eyj' in lower
+            or 'bearer ' in lower
+            or 'token' in lower
+            or 'secret' in lower
+            or 'password' in lower
+        )
+
+    def _public_continuous_payload(self, value: Any) -> Any:
+        cleaned = public_cockpit_value(value, extra_secrets=self._secrets())
+        if isinstance(value, dict) and isinstance(cleaned, dict):
+            if self._is_safe_user_label(value.get('submitted_by')):
+                cleaned['submitted_by'] = value['submitted_by']
+            raw_camps = value.get('campaigns')
+            clean_camps = cleaned.get('campaigns')
+            if isinstance(raw_camps, list) and isinstance(clean_camps, list):
+                for raw_c, clean_c in zip(raw_camps, clean_camps):
+                    if (
+                        isinstance(raw_c, dict)
+                        and isinstance(clean_c, dict)
+                        and self._is_safe_user_label(raw_c.get('submitted_by'))
+                    ):
+                        clean_c['submitted_by'] = raw_c['submitted_by']
+        return cleaned
+
     def continuous_runs_status(self) -> dict[str, Any]:
-        return public_cockpit_value(self.continuous_controller.status(), extra_secrets=self._secrets())
+        return self._public_continuous_payload(self.continuous_controller.status())
 
     def start_continuous_run(self, payload: dict[str, Any], release_gate=None) -> dict[str, Any]:
         try:
             res = (self.continuous_controller.start_campaign(payload, release_gate=release_gate)
                    if release_gate else self.continuous_controller.start_campaign(payload))
-            return public_cockpit_value(res, extra_secrets=self._secrets())
+            return self._public_continuous_payload(res)
         except ReviewerPreflightError as exc:
             raise HTTPException(400, exc.detail) from None
         except tla_check.PlannerRuntimeError as exc:
@@ -389,8 +423,9 @@ class FactoryCockpitService:
 
     def start_fresh_bluezone(self, payload: dict[str, Any]) -> dict[str, Any]:
         try:
-            return public_cockpit_value(self.continuous_controller.start_campaign(payload, fresh=True),
-                                        extra_secrets=self._secrets())
+            return self._public_continuous_payload(
+                self.continuous_controller.start_campaign(payload, fresh=True)
+            )
         except ReviewerPreflightError as exc:
             raise HTTPException(400, exc.detail) from None
         except tla_check.PlannerRuntimeError as exc:
@@ -402,7 +437,7 @@ class FactoryCockpitService:
     def stop_continuous_run_after_current(self, campaign_id: str) -> dict[str, Any]:
         try:
             res = self.continuous_controller.stop_after_current(campaign_id)
-            return public_cockpit_value(res, extra_secrets=self._secrets())
+            return self._public_continuous_payload(res)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from None
 
@@ -806,6 +841,14 @@ def attach_cockpit_routes(
     async def cockpit_continuous_runs_start(request: Request):
         check_origin(request)
         payload = await _read_optional_json(request, max_bytes=16384)
+        if not str(payload.get('submitted_by') or '').strip():
+            header_user = (
+                request.headers.get('tailscale-user-login')
+                or request.headers.get('x-forwarded-user')
+                or ''
+            ).strip()
+            if header_user:
+                payload = dict(payload, submitted_by=header_user)
         prepare = getattr(request.state, 'prepare_release', None)
         if prepare is not None:
             release = await call(prepare, payload)
@@ -819,6 +862,14 @@ def attach_cockpit_routes(
     async def cockpit_fresh_bluezone_start(request: Request):
         _check_fresh_operator(request)
         payload = await _read_optional_json(request, max_bytes=16384)
+        if not str(payload.get('submitted_by') or '').strip():
+            header_user = (
+                request.headers.get('tailscale-user-login')
+                or request.headers.get('x-forwarded-user')
+                or ''
+            ).strip()
+            if header_user:
+                payload = dict(payload, submitted_by=header_user)
         return await call(resolved_service.start_fresh_bluezone, payload)
 
     @app.post(PREFIX + '/continuous-runs/{campaign_id}/stop-after-current')
