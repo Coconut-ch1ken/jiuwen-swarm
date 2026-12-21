@@ -27,7 +27,8 @@ shortlist and tool-free suggestions in a binding slot are advice. Consider other
 cataloged capsules if the brief marks that shortlist as advice. Eligibility on a
 hand-authored task contract remains a restriction. Each entry names its capsule,
 the outputs on which it works, and checker.tools for any contracted checker
-capabilities and their output coverage. Read the capsule's actor and checker
+capabilities and their output coverage.
+Exact JSON shape of each `ccs` entry: `{"cc": "<capsule-id>", "outputs": ["<output-name>"], "checker": {"tools": []}}` (or with contracted checker rows inside `checker.tools`). Read the capsule's actor and checker
 materials to make that choice. Match the required output to a declared actor operation or
 an actor skill usable with the node's tools. A checker-only operation can judge the output.
 A capsule name, a planner suggestion, and a passing fixture each leave applicability
