@@ -11,7 +11,8 @@ from .contract import atomic_json
 from .redact import sanitize
 
 
-STAGES = ('setup', 'source', 'intent', 'planner', 'factory', 'lab', 'worker')
+STAGES = ('setup', 'source', 'intent', 'planner', 'factory', 'lab_queued', 'lab', 'worker')
+DELIVERY_FIELDS = ('requested_deliveries', 'actual_deliveries', 'unsettled_batches', 'batch_failures')
 _REMEDIES = {
     'source_clone_failed': 'Source clone failed. Check access to the pinned revision and source mirror.',
     'invalid_path_input': 'Setup received a list where a single path was required. Check the wave inputs.',
@@ -34,6 +35,7 @@ _REMEDIES = {
     'gpu_lock_unavailable': 'Worker GPU lock is busy or FACTORY_GPU_LOCK_DIR is not provisioned. Wait for active GPU runs to finish or provision locks.',
     'lab_mailbox_unavailable': 'Lab mailbox could not be reached. Check FACTORY_LAB_MAILBOX and Lab Manager status.',
     'iteration_exhausted': 'Scheduler stopped with iteration_exhausted. Check the paused node and its budget.',
+    'incomplete_delivery': 'Factory did not finish all requested deliveries. Check the failed batches before retrying.',
     'report_mismatch': 'Lab report does not match the submitted campaign',
     'worker_exited': 'The worker stopped without a wave result. Check the last recorded stage.',
     'worker_timeout': 'The worker exceeded its execution budget. Check the last recorded stage.',
@@ -81,7 +83,7 @@ def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
     if 'no staged local gguf' in text:
         return diagnostic('model_file_missing', 'setup', exit_code)
     if 'already reserved' in text or 'provisioned lock' in text:
-        return diagnostic('gpu_lock_unavailable', 'setup', exit_code)
+        return diagnostic('gpu_lock_unavailable', stage if stage in STAGES else 'setup', exit_code)
     if 'turn_failed' in text or 'quota' in text or 'insufficient_quota' in text or 'credit' in text:
         return diagnostic('model_bridge_quota_depleted', stage if stage in STAGES else 'worker', exit_code)
     if ('badrequesterror' in text or 'error code: 400' in text or 'invalid_completion_request' in text
@@ -91,7 +93,7 @@ def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
         return diagnostic('model_api_auth_failed', stage if stage in STAGES else 'worker', exit_code)
     if ('apiconnectionerror' in text or 'apitimeouterror' in text or 'readtimeout' in text
             or 'connecterror' in text or 'error code: 502' in text or 'error code: 503' in text
-            or 'error code: 504' in text or 'bad gateway' in text):
+            or 'error code: 504' in text or 'bad gateway' in text or 'model_transport_failed' in text):
         return diagnostic('model_api_unreachable', stage if stage in STAGES else 'worker', exit_code)
     if 'lab mailbox' in text or ('19225' in text and 'refused' in text):
         return diagnostic('lab_mailbox_unavailable', 'lab', exit_code)
@@ -109,12 +111,50 @@ def _known(code):
     return isinstance(code, str) and (code in _REMEDIES or re.fullmatch('unclassified-[0-9a-f]{16}', code))
 
 
+def delivery_progress(result, wave, requested):
+    """Only publish bounded counts, scoped batch IDs and known reasons from a worker."""
+    if not any(key in result for key in DELIVERY_FIELDS):
+        return {}  # Legacy workers have no batch accounting.
+    actual = result.get('actual_deliveries')
+    unsettled = result.get('unsettled_batches', [])
+    failures = result.get('batch_failures', [])
+    batch = re.compile(re.escape(wave) + r'-batch[1-9][0-9]{0,3}')
+    if (type(result.get('requested_deliveries')) is not int or result['requested_deliveries'] != requested
+            or type(actual) is not int or not 0 <= actual <= requested
+            or not isinstance(unsettled, list) or len(unsettled) > requested
+            or any(not isinstance(item, str) or not batch.fullmatch(item) for item in unsettled)
+            or not isinstance(failures, list) or len(failures) > 2 * requested):
+        raise WaveAttemptError(diagnostic('invalid_result', 'worker'), 'incomplete')
+    rows = []
+    reasons = {'planner': ('model_call_failed', 'rounds_exhausted', 'tlc_timeout'),
+               'scheduler': ('unsettled', 'partial', 'short', 'skipped')}
+    for row in failures:
+        if (not isinstance(row, dict) or not isinstance(row.get('batch_id'), str)
+                or not batch.fullmatch(row['batch_id']) or not isinstance(row.get('phase'), str)
+                or row.get('reason') not in reasons.get(row['phase'], ())):
+            raise WaveAttemptError(diagnostic('invalid_result', 'worker'), 'incomplete')
+        rows.append({key: row[key] for key in ('batch_id', 'phase', 'reason')})
+    if not unsettled:
+        unsettled = [row['batch_id'] for row in rows if row['reason'] == 'unsettled']
+    return dict(requested_deliveries=requested, actual_deliveries=actual, unsettled_batches=unsettled,
+                batch_failures=rows)
+
+
+def incomplete_delivery(progress):
+    if not progress:
+        return False
+    return (progress['actual_deliveries'] != progress['requested_deliveries']
+            or bool(progress['unsettled_batches'])
+            or any(row['phase'] == 'scheduler' for row in progress['batch_failures']))
+
+
 class WaveAttemptError(RuntimeError):
     """A safe worker diagnostic, including whether a terminal result was actually observed."""
 
-    def __init__(self, details, status='failed'):
+    def __init__(self, details, status='failed', *, progress=None):
         super().__init__(details['reason'])
         self.details = dict(details, status=status, terminal=status == 'failed')
+        self.progress = progress or {}
 
 
 def exception_details(exc):
@@ -134,7 +174,7 @@ def record_exception(campaign, exc, when):
     return details['reason']
 
 
-def worker_failure(result, directory, code):
+def worker_failure(result, directory, code, *, progress=None):
     from .gui_wave_archives import stage_evidence
 
     if not result:
@@ -142,7 +182,7 @@ def worker_failure(result, directory, code):
         return WaveAttemptError({**diagnostic('worker_exited', evidence['stage'], code), **evidence}, 'abandoned')
     if result.get('status') != 'failed' or result.get('terminal', True) is not True:
         return WaveAttemptError(diagnostic('invalid_result', 'worker', code), 'incomplete')
-    return WaveAttemptError(failed_result(result))
+    return WaveAttemptError(failed_result(result), progress=progress)
 
 
 def failed_result(result):

@@ -722,6 +722,29 @@ test('issues #453, #459, #471: human-readable IDs, TaskGraph layout, default pro
   assert.equal(sortedBz.at(-1).model_id, 'model/lfm2.5-350m');
 });
 
+test('issue #488 shows a GPU wait and reports incomplete delivery counts', () => {
+  const campaign = {
+    status: 'running',
+    current_iteration: 1,
+    iterations_k: 2,
+    wave_attempts: [{ stage: 'lab_queued' }],
+  };
+  const waiting = deriveSimpleProgressState(campaign);
+  assert.equal(waiting.headline, 'Waiting for GPUs');
+  assert.equal(waiting.isRunning, true);
+  assert.equal(waiting.activeStepIndex, 2);
+  const failed = deriveSimpleProgressState({
+    ...campaign,
+    status: 'failed',
+    wave_attempts: [{ stage: 'factory' }],
+    error: 'Model endpoint unavailable.',
+    actual_deliveries: 8,
+    requested_deliveries: 16,
+  });
+  assert.equal(failed.isRunning, false);
+  assert.match(failed.detail, /8 of 16 candidates delivered.*Model endpoint unavailable/);
+});
+
 test('issue #477: Simple 3-Step Optimize My Model routes, chat intent intake, clarification, progress, and results', () => {
   assert.equal(optimizeHref(), '#factory/optimize');
   assert.deepEqual(readFactoryEntry('#factory/optimize'), { view: 'optimize' });

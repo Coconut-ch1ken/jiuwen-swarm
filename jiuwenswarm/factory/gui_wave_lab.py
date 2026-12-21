@@ -1,5 +1,6 @@
 """Bluezone's paired, two-tier greedy parity and throughput measurements."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 import ctypes
 import json
 import math
@@ -13,7 +14,7 @@ from threading import Event, Thread
 from pathlib import Path
 
 from .capability_capsules.cuda_op_timer.run import _fetch
-from .gui_wave_isolation import gpu_locks, lab_python
+from .gui_wave_isolation import GpuLeaseBusy, gpu_locks, lab_python
 from . import bluezone_screen as screening
 
 PORT = 5175
@@ -327,8 +328,38 @@ def validate_fresh_samples(samples, tier, peak, budget):
                 raise ValueError(f'Bluezone Tier-{tier} device receipt has invalid native samples for {workload}')
 
 
+@contextmanager
+def _lab_gpu_locks(gpus, on_stage):
+    """Retry only acquisition of the full pair, never the measurement body."""
+    deadline = None
+    delay = 0.25
+    with ExitStack() as leases:
+        try:
+            while True:
+                try:
+                    leases.enter_context(gpu_locks(gpus))
+                    break
+                except GpuLeaseBusy:
+                    # gpu_locks has already closed any partially acquired leases.
+                    if deadline is None:
+                        deadline = time.monotonic() + 60
+                        if on_stage is not None:
+                            on_stage('lab_queued')
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(delay, remaining))
+                    if time.monotonic() >= deadline:
+                        raise
+                    delay = min(delay * 2, 2)
+        finally:
+            if deadline is not None and on_stage is not None:
+                on_stage('lab')
+        yield
+
+
 def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, fresh=None, checkpoint=None,
-              fast_screen=False, resident=False):
+              fast_screen=False, resident=False, on_stage=None):
     from . import bluezone_resident
     from .bluezone_runtime import cuda_library_manifest, verify_libraries, verify_trace
     from .gui_wave_executor import write_json
@@ -485,7 +516,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     candidates = {row['id']: row for row in contenders}
     # bwrap --die-with-parent follows its spawning thread. Close the resident
     # children before the pool threads exit, and release both GPU leases last.
-    with (gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool,
+    with (_lab_gpu_locks(gpus, on_stage), ThreadPoolExecutor(max_workers=2) as pool,
           bluezone_resident.sessions(gpus, resident) as sessions):
         if managed_runtime and (len(candidates) != len(contenders) or stock['id'] in candidates):
             raise ValueError('Duplicate Bluezone candidate identity')
