@@ -1069,3 +1069,15 @@ def test_bluezone_discovery_keeps_explicit_tool_pins_and_versioned_mounts(tmp_pa
     monkeypatch.setattr(kernel_counters, 'access', lambda: 'admin_only')
     result = kernel_counters.collect({}, [], {}, '', {}, tmp_path, 5)
     assert result['reason'] == 'counter_permission_denied' and not result['tool_available']
+
+
+@pytest.mark.parametrize('detail', [
+    'Actor model bridge retries exhausted: Error code: 500 - Failed to parse tool call arguments as JSON',
+    'Actor generated invalid tool-call JSON on turn 1',
+])
+def test_scheduler_parse_failure_is_not_a_bridge_outage(detail):
+    from jiuwenswarm.factory import gui_wave_attempts
+
+    row = gui_wave_attempts.failure_details('Scheduler did not settle wave: ' + detail + ' /private/data')
+    assert (row['stage'], row['error_id']) == ('factory', 'malformed_tool_call')
+    assert 'private' not in row['reason']

@@ -39,6 +39,7 @@ _REMEDIES = {
     'iteration_exhausted': 'Scheduler stopped with iteration_exhausted. Check the paused node and its budget.',
     'incomplete_delivery': 'Factory did not finish all requested deliveries. Check the failed batches before retrying.',
     'scheduler_replan': 'Scheduler paused for replanning. Review the revised plan and source scope before retrying.',
+    'malformed_tool_call': 'The model returned invalid tool-call JSON. Check the argument size and escaping.',
     'model_bridge_unavailable': 'The model request failed. Check model availability before retrying.',
     'report_mismatch': 'Lab report does not match the submitted campaign',
     'worker_exited': 'The worker stopped without a wave result. Check the last recorded stage.',
@@ -75,6 +76,8 @@ def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
         return diagnostic('iteration_exhausted', 'factory')
     if text.startswith('scheduler did not settle ') and re.search(r': replan (?:request )?[0-9a-f]{32}:', text):
         return diagnostic('scheduler_replan', 'factory')
+    if 'invalid tool-call json' in text or 'failed to parse tool call arguments as json' in text:
+        return diagnostic('malformed_tool_call', 'factory' if text.startswith('scheduler did not settle ') else stage)
     if model_bridge_failed(text, stage=stage):
         return diagnostic('model_bridge_unavailable', 'factory' if text.startswith('scheduler did not settle ') else stage)
     if 'clone' in text and ('git' in text or 'source' in text):

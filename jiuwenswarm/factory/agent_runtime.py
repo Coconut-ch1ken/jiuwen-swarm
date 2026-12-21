@@ -485,11 +485,19 @@ async def _run(request, mcp_path, role, events, settings):
                          'Use the host-captured diff identity from node check receipts for checker claims. '
                          'Local patch diagnostics can serialize the same source changes differently. '
                          'Keep JSON tool-call string arguments concise (< 1,500 chars); do not embed large '
-                         'multi-line markdown reports or code dumps inline in tool-call JSON. For large '
+                         'multi-line markdown reports or code dumps inline in tool-call JSON. If no file writer is '
+                         'available, use compact inline JSON with escaped strings. Otherwise for large '
                          'reports or engine maps, write the content to a file inside FACTORY_WORKSPACE first '
                          'and publish it by path via factory.evidence.publish(type="artifact", '
                          'record={"path": "<relative_or_abs_path>", "media_type": "text/markdown"}), then cite '
                          'the returned artifact_id in observations or node_check refs.')
+        if (Path(env['FACTORY_WORKSPACE']) / '.git').exists():
+            instructions += (' Your workspace is already the Git root. When engine_inspector is bound, '
+                             'call factory.engine_inspector.inspect with inputs={"source":"workspace","subpath":"."}. '
+                             'Do not prepend the task source subpath. Check the receipt state before citing it.')
+        instructions += (' Without a file writer use factory.evidence.publish with '
+                         'inputs={"type":"artifact","record":{"text":"<short evidence>","media_type":"text/plain"}}. '
+                         'Only decisions use expected_rev. Use the returned artifact ID in evidence references.')
     query = request.params['query']
     packet = _handoff_packet(query, env) if role == 'actor' else None
     from .deep_agent_runtime import SCHEDULER_HARD_BUDGET
@@ -506,6 +514,10 @@ async def _run(request, mcp_path, role, events, settings):
                                  'Stop exploratory searches as soon as the pinned profile and target edit sites are confirmed, '
                                  'and commit your diff or decision promptly.')
             if role == 'actor' and any(tool.name == 'cc_source_recheck_ranges' for tool in page.tools):
+                instructions += (' For file discovery call factory.source_workbench.inspect with inputs={} or a '
+                                 'relative prefix. Use exact relative filenames from result.files for read and '
+                                 'cc_source_find. Never prepend root, task ID or repository name. Verify one file '
+                                 'before batching searches. Do not pass a directory as a filename.')
                 instructions += (' For Workbench source evidence, call cc_source_recheck_ranges with the exact byte '
                                  'ranges. Publish an observation through factory.evidence.publish with this node in '
                                  'values.node_id and the returned workbench object verbatim in values.workbench. '
@@ -554,7 +566,7 @@ async def _run(request, mcp_path, role, events, settings):
 
 async def runtime_stream(request, mcp_path, *, role):
     """Adapt native Jiuwen execution events to the Factory's existing turn recorder."""
-    from .transport import TRANSIENT_TRANSPORT, TransientTransportError
+    from .transport import MALFORMED_TOOL_CALL, TRANSIENT_TRANSPORT, MalformedToolCallError, TransientTransportError
 
     try:
         settings = model_api_settings(role, request.params.get('model_name'))
@@ -573,7 +585,9 @@ async def runtime_stream(request, mcp_path, *, role):
             cause = exc
             while isinstance(cause, BaseExceptionGroup) and len(cause.exceptions) == 1:
                 cause = cause.exceptions[0]
-            if isinstance(cause, TransientTransportError):
+            if role == 'actor' and isinstance(cause, MalformedToolCallError):
+                code = MALFORMED_TOOL_CALL
+            elif isinstance(cause, TransientTransportError):
                 code = TRANSIENT_TRANSPORT
             elif role == 'scheduler' and isinstance(cause, SchedulerIterationExhausted):
                 code = SCHEDULER_ITERATION_EXHAUSTED

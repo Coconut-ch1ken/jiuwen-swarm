@@ -116,6 +116,8 @@ def test_only_exhausted_actor_with_retained_diff_gets_one_handoff(
                      query, session_id, events, timeout, authorize=None, *, receipt_dir=None):
         calls.append((iterations, [tool.name for tool in tools], session_id))
         if authorize is None:
+            assert ('already the Git root' in instructions) == (role == 'actor')
+            assert ('Only decisions use expected_rev' in instructions) == (role == 'actor')
             assert ('locate call sites by literal' in instructions) == (role == 'actor')
             return {'result_type': 'error', 'output': status}
         assert json.loads(query)['checkout'] == str(tmp_path.resolve())

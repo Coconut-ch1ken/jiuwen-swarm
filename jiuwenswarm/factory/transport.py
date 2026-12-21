@@ -15,8 +15,30 @@ class TransientTransportError(RuntimeError):
     """A model call exhausted its transport retry budget."""
 
 
+MALFORMED_TOOL_CALL = 'malformed_tool_call'
+
+
+class MalformedToolCallError(TransientTransportError):
+    """The provider rejected generated tool arguments after bounded retries."""
+
+
+def is_tool_parse_error(exc):
+    """OpenJiuwen sometimes retains only the provider message."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        text = str(exc).lower()
+        if ('failed to parse tool call arguments as json' in text and
+                (getattr(exc, 'status_code', None) == 500 or 'error code: 500' in text)):
+            return True
+        exc = exc.__cause__
+    return False
+
+
 def is_server_500_error(exc):
     """Return True when an exception chain carries an HTTP 500 server error (e.g. tool-call parse 500)."""
+    if is_tool_parse_error(exc):
+        return True
     seen = set()
     cur = exc
     while cur is not None and id(cur) not in seen:
@@ -61,9 +83,13 @@ async def retry_model_call(call, *, on_retry=None):
         try:
             return await call()
         except Exception as exc:
-            if not is_transient_transport(exc):
+            parse_error = is_tool_parse_error(exc)
+            if not parse_error and not is_transient_transport(exc):
                 raise
             if attempt == retries:
+                if parse_error:
+                    raise MalformedToolCallError(
+                        f'Invalid tool-call JSON after {attempt + 1} call(s)') from exc
                 raise TransientTransportError(
                     f'Model bridge unavailable after {attempt + 1} call(s): {exc}') from exc
             if on_retry is not None:

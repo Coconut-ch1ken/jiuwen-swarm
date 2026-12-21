@@ -21,7 +21,7 @@ from .file_lock import exclusive_file_lock
 from .run_pause import unworked_turns
 from .jobs import Jobs
 from .store import ScopeDenied, Store, TASK_INPUTS
-from .transport import TRANSIENT_TRANSPORT
+from .transport import MALFORMED_TOOL_CALL, TRANSIENT_TRANSPORT
 
 # Controller-owned optional inputs use Store's existing additive schema boundary.
 TASK_INPUTS.update(resources="JSON NOT NULL DEFAULT '{}'", capability_cc="TEXT NOT NULL DEFAULT ''")
@@ -621,7 +621,7 @@ class Controller:
             telemetry_emit(self.home, 'agent.turn', task_id, turn=turn, start=started,
                            duration_ms=(self.clock() - started) * 1000, tool_calls=calls,
                            tokens=tokens, outcome=outcome)
-        if turn_error == TRANSIENT_TRANSPORT or (
+        if turn_error in (TRANSIENT_TRANSPORT, MALFORMED_TOOL_CALL) or (
                 turn_error in {'TURN_FAILED', 'SIGN_IN_REQUIRED', 'SUBSCRIPTION_REQUIRED'}
                 and not produced_work and not (tokens or {}).get('output_tokens')
                 and evidence_signature() == initial_signature):
@@ -629,6 +629,8 @@ class Controller:
             reason = (f'Actor model bridge retries exhausted on turn {turn}: {error_detail}'
                       if turn_error == TRANSIENT_TRANSPORT else
                       f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})')
+            if turn_error == MALFORMED_TOOL_CALL:
+                reason = f'Actor generated invalid tool-call JSON on turn {turn}: {error_detail}'
             pause(self.store, task_id, reason, by='controller',
                   unworked=dict(node_id=node_id, turn=turn, session=session_id or task_id,
                                 code=turn_error, detail=error_detail))

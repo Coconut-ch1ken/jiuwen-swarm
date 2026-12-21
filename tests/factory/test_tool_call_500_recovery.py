@@ -80,3 +80,24 @@ async def test_transport_retry_model_does_not_inject_hint_on_503_or_timeout(monk
     assert result == {'content': 'ok'}
     assert len(seen_calls) == 2
     assert len(seen_calls[1]) == 1
+
+
+@pytest.mark.asyncio
+async def test_wrapped_parse_failure_has_bounded_retries_and_safe_diagnostic(monkeypatch):
+    monkeypatch.setenv('FACTORY_TRANSPORT_RETRY_BASE_SEC', '0')
+    monkeypatch.setenv('FACTORY_TRANSPORT_MAX_RETRIES', '4')
+    calls = []
+
+    async def fail(self, messages, **kwargs):
+        calls.append(list(messages))
+        raise RuntimeError('[181001] InternalServerError: Error code: 500 - '
+                           'Failed to parse tool call arguments as JSON: private argument')
+
+    model = deep_agent_runtime._TransportRetryModel.__new__(deep_agent_runtime._TransportRetryModel)
+    with patch.object(deep_agent_runtime.Model, 'invoke', fail):
+        with pytest.raises(transport.MalformedToolCallError) as error:
+            await model.invoke([{'role': 'user', 'content': 'Inspect'}])
+    assert str(error.value) == 'Invalid tool-call JSON after 5 call(s)'
+    assert [len(messages) for messages in calls] == [1, 2, 2, 2, 2]
+    assert 'Without a file writer' in calls[-1][-1]['content']
+    assert not transport.is_tool_parse_error(RuntimeError('Error code: 500 - unavailable'))

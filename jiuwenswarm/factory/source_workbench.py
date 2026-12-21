@@ -26,7 +26,8 @@ def _parts(value):
     path = PurePosixPath(value)
     parts = value.split('/')
     if path.is_absolute() or any(p in {'', '.', '..'} or p.lower() == '.git' or p.startswith('-') for p in parts):
-        raise ScopeDenied('Source path must stay outside Git metadata and inside the checkout')
+        raise ScopeDenied('Source path must stay outside Git metadata and inside the checkout. '
+                          'Pass a relative file from inspect result.files without the root.')
     return parts
 
 
@@ -204,7 +205,12 @@ class Workbench:
 
     def read(self, inputs):
         _fields(inputs, ('path',), ('offset', 'limit'))
-        data, _ = self.bytes(inputs['path'])
+        try:
+            data, _ = self.bytes(inputs['path'])
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as exc:
+            # A wrong filename is an input error. Other I/O failures still propagate.
+            raise ValueError('Use a relative file from inspect result.files. Omit the workspace, repository '
+                             'directory and task ID. List files with inspect and a relative prefix.') from exc
         offset, limit = inputs.get('offset', 0), inputs.get('limit', 65536)
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 262144:
             raise ValueError('Use a nonnegative byte offset and limit 1..262144')
