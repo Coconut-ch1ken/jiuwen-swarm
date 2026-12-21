@@ -663,6 +663,7 @@ export interface ModelProviderStatus {
   provider: ModelProviderId;
   display_name: string;
   enabled: boolean;
+  oauth_enabled?: boolean;
   installed: boolean;
   cli_version: string | null;
   state: 'ready' | 'signing_in' | 'signed_out' | 'cli_missing' | 'unavailable' | string;
