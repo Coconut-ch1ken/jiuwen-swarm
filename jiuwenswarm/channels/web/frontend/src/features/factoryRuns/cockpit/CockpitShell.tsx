@@ -4,6 +4,7 @@ import { cockpitHref, optimizeHref, type CockpitLoop } from '../softwareFactoryN
 import { ArtifactModal } from './ArtifactModal';
 import { CcFactoryPanel, type CcFactorySubTab } from './CcFactoryPanel';
 import { CockpitKpiBar } from './CockpitKpiBar';
+import { CockpitSettingsPanel } from './CockpitSettingsPanel';
 import { ConnectLabModal } from './ConnectLabModal';
 import { FactoryOverviewPanel, type FactorySubTab } from './FactoryOverviewPanel';
 import { LabWorkbenchPanel } from './LabWorkbenchPanel';
@@ -19,7 +20,9 @@ import {
   cockpitApi,
   type CockpitLineage,
   type LiveBenchmarkPoint,
+  type ModelProvidersSnapshot,
 } from './cockpitApi';
+import { activePoolSummary } from './modelSettingsModel';
 import {
   E2E_STEPS,
   ROOFLINE_STRATUM_META,
@@ -81,6 +84,22 @@ export function CockpitShell({
   const [benchmarkProfile, setBenchmarkProfile] = useState<HardwareProfileId | null>(null);
   const [tab, setTabState] = useState<CockpitLoopTab>(initialLoop);
   const [connectLabOpen, setConnectLabOpen] = useState(false);
+  const [modelPool, setModelPool] = useState<ModelProvidersSnapshot | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void cockpitApi
+      .getModelProviders()
+      .then((snap) => {
+        if (active) setModelPool(snap);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const poolSummary = useMemo(() => activePoolSummary(modelPool), [modelPool]);
   const trackB = useTrackBRuns(tab === 'track_b');
   const repoBench = useMemo(() => computeRepoFactoryBenchmark(trackB.runs), [trackB.runs]);
   const [benchSub, setBenchSub] = useState<BenchmarkFocusDim>(
@@ -514,6 +533,25 @@ export function CockpitShell({
               <Plug size={11} aria-hidden />
               <span>Connect Lab</span>
             </button>
+            <button
+              type="button"
+              className={`ck-sim-btn ${tab === 'settings' ? 'is-active' : ''}`}
+              onClick={() => navigate('settings')}
+              title="Sign in to Codex or Gemini and choose the active model for Software Factory"
+              data-testid="cockpit-settings-btn"
+            >
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  background: modelPool ? (poolSummary.activeReady ? '#10b981' : '#f59e0b') : '#94a3b8',
+                  display: 'inline-block',
+                }}
+              />
+              <Settings size={11} aria-hidden />
+              <span>Settings</span>
+            </button>
           </div>
 
           <span
@@ -749,6 +787,33 @@ export function CockpitShell({
           </>
         )}
 
+        {tab === 'settings' && (
+          <>
+            <div className="ck-sub-tabs">
+              <span className="ck-sub-label">Settings:</span>
+              <span className="ck-pill ck-pill-l1">Model Accounts &amp; Pool</span>
+              {modelPool && (
+                <span className="ck-sub-note">
+                  Active: {poolSummary.activeProvider === 'gemini' ? 'Gemini' : 'Codex'} ({poolSummary.activeModel})
+                </span>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
+              <button
+                type="button"
+                className="ck-btn ck-btn-ghost"
+                style={{ padding: '4px 10px', fontSize: 11 }}
+                onClick={() => {
+                  setFactorySub('intent');
+                  navigate('factory', 'intent');
+                }}
+              >
+                Back to Factory
+              </button>
+            </div>
+          </>
+        )}
+
         {tab === 'cc_factory' && (
           <>
             <div className="ck-sub-tabs">
@@ -917,7 +982,19 @@ export function CockpitShell({
               </div>
             )}
 
-            {tab !== 'track_b' && (tab !== 'rsi' && loading && !snapshot ? (
+            {tab === 'settings' && (
+              <CockpitSettingsPanel
+                onBackToFactory={() => {
+                  setFactorySub('intent');
+                  navigate('factory', 'intent');
+                }}
+                onOpenConnectLab={() => setConnectLabOpen(true)}
+                onNotify={showToast}
+                onPoolUpdated={(snap) => setModelPool(snap)}
+              />
+            )}
+
+            {tab !== 'track_b' && tab !== 'settings' && (tab !== 'rsi' && loading && !snapshot ? (
               <div className="ck-card" style={{ textAlign: 'center', padding: 36, color: '#64748b' }}>
                 Loading unified 3-Loop Cockpit telemetry…
               </div>

@@ -226,3 +226,20 @@ The Python diff from `git diff --binary --abbrev=9 1826be15a -- '*.py' | sha256s
 has SHA-256 `6f3f21f4c8bef58414cda906c427b9dee6b7ed6854a9561a8acbeadda89317e5`.
 GPU measurements used fixtures. The live Bluezone paired wave, its Manager
 receipts and Discord delivery remain unverified.
+
+## M2 conflict resolution after #506
+
+Verified #435 with M2 `52995938c` on 2026-12-21. Cockpit checks delivery
+counts against the retained Lab handoff. Physical contention requeues
+the pair before backoff and restores the Lab stage before building or
+timing out. The 16-candidate worker fixture used the shared dispatcher.
+The tests covered a final retry, timeout cleanup and a worker claiming
+a second delivery missing from a verified report.
+
+The Factory selection passed 447 tests. The Lab, delivery and Cockpit
+selection passed 260 tests, with 64 release and screening checks run
+separately to isolate the test Manager URL. Cockpit passed 20 frontend
+tests and the Vite build. Chromium replay passed four tests and skipped
+the opt-in live gate. These checks used temporary locks and simulated GPU
+measurements. The Python diff from `git diff --binary --abbrev=9 52995938c -- '*.py' | sha256sum`
+has SHA-256 `e02b635c08e6ca62f2432b575324201fc7e8fe32b2778b9e950d967e7565b85e`.

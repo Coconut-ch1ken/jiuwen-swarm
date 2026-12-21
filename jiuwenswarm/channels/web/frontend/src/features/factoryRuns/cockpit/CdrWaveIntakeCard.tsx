@@ -720,8 +720,21 @@ export function CdrWaveIntakeCard({
             </span>
           </div>
           <div style={{ fontSize: 11.5 }}>{activeCampaign.bridge_diagnostic.summary}</div>
-          <div style={{ fontSize: 11, color: '#7f1d1d' }}>
-            <strong>Next step:</strong> {activeCampaign.bridge_diagnostic.guidance}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ fontSize: 11, color: '#7f1d1d' }}>
+              <strong>Next step:</strong> {activeCampaign.bridge_diagnostic.guidance}
+            </div>
+            <button
+              type="button"
+              className="ck-btn ck-btn-ghost"
+              style={{ padding: '4px 10px', fontSize: 11 }}
+              onClick={() => {
+                window.location.hash = '#factory/cockpit?loop=settings';
+              }}
+              data-testid="quota-banner-open-settings-btn"
+            >
+              Switch Account in Settings →
+            </button>
           </div>
         </div>
       )}

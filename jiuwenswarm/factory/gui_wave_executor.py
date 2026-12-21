@@ -189,12 +189,51 @@ def campaign_report(directory, campaign_id, digest):
     return path
 
 
+def _pool_routing_model_overrides() -> dict[str, str]:
+    """Read user-selected active model routing from Cockpit Settings (routing.json) when present."""
+    try:
+        from jiuwenswarm.server.runtime.model_pool import default_pool_root
+        routing_path = default_pool_root() / 'routing.json'
+        if not routing_path.is_file():
+            return {}
+        data = json.loads(routing_path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            return {}
+    except Exception:
+        return {}
+    default_model = str(data.get('default_model') or '').strip()
+    role_models = data.get('role_models') if isinstance(data.get('role_models'), dict) else {}
+    overrides: dict[str, str] = {}
+    if default_model:
+        overrides['FACTORY_AGENT_MODEL'] = default_model
+        overrides['FACTORY_ACTOR_MODEL'] = default_model
+        overrides['FACTORY_INTENT_MODEL'] = default_model
+        overrides['FACTORY_PLANNER_MODEL'] = default_model
+        overrides['FACTORY_SCHEDULER_MODEL'] = default_model
+        overrides['FACTORY_REVIEW_MODEL'] = default_model
+    role_env_map = {
+        'intent': 'FACTORY_INTENT_MODEL',
+        'planner': 'FACTORY_PLANNER_MODEL',
+        'scheduler': 'FACTORY_SCHEDULER_MODEL',
+        'actor': 'FACTORY_ACTOR_MODEL',
+        'reviewer': 'FACTORY_REVIEW_MODEL',
+    }
+    for role_key, env_key in role_env_map.items():
+        val = str(role_models.get(role_key) or '').strip()
+        if val:
+            overrides[env_key] = val
+    return overrides
+
+
 def _worker_environment():
     env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
     env.pop('COCKPIT_OPERATOR_TOKEN', None)
     env.pop('COCKPIT_OPERATOR_TOKEN_FILE', None)
     env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
     env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
+    overrides = _pool_routing_model_overrides()
+    if overrides:
+        env.update(overrides)
     return env
 
 
@@ -364,8 +403,12 @@ class WaveExecutor:
             if timed_out and result.get('status') != 'failed':
                 stage = stage_evidence(directory)['stage']
                 raise attempts.WaveAttemptError(attempts.diagnostic('worker_timeout', stage), 'abandoned')
+            progress = attempts.delivery_progress(result, wave, spec.get('deliveries_per_run'))
+            if result.get('status') in ('partial', 'paused', 'unsettled') or (
+                    result.get('status') == 'completed' and attempts.incomplete_delivery(progress)):
+                raise attempts.WaveAttemptError(attempts.diagnostic('incomplete_delivery', 'factory'), progress=progress)
             if code or not result or result.get('status') == 'failed' or result.get('error'):
-                failure = attempts.worker_failure(result, directory, code)
+                failure = attempts.worker_failure(result, directory, code, progress=progress)
                 if release and result.get('release_error'):
                     from .release_gate.contract import GateError
                     raise GateError('failed', result['release_error']) from failure
@@ -412,14 +455,25 @@ class WaveExecutor:
                     })
                     result['report_sha256'] = hashlib.sha256(report_path.read_bytes()).hexdigest()
                 write_json(directory / 'wave-result.json', result)
-            elif 'lab_dispatch' in result:
-                # The Agent has already published this report. Only certify the returned winner here.
-                winner = _dispatch_winner(handoff, board, result)
             else:
-                winner = _winner(handoff, board)
-                retained = result.get('winner') or {}
-                if retained.get('id') != winner['id'] or retained.get('decode_tok_s') != winner['decode_tok_s']:
-                    raise ValueError('Worker winner does not match the certified leaderboard')
+                # A pre-fix worker can report success despite retaining an unsettled batch.
+                # Legacy workers without batch accounting may only report the winning arm.
+                if progress or handoff.get('batch_failures'):
+                    handoff_progress = attempts.delivery_progress(dict(
+                        requested_deliveries=spec['deliveries_per_run'], actual_deliveries=len(handoff['deliveries']),
+                        batch_failures=handoff.get('batch_failures', []),
+                    ), wave, spec['deliveries_per_run'])
+                    if attempts.incomplete_delivery(handoff_progress):
+                        raise attempts.WaveAttemptError(attempts.diagnostic('incomplete_delivery', 'factory'),
+                                                        progress=handoff_progress)
+                if 'lab_dispatch' in result:
+                    # The Agent has already published the report. Only certify the returned winner here.
+                    winner = _dispatch_winner(handoff, board, result)
+                else:
+                    winner = _winner(handoff, board)
+                    retained = result.get('winner') or {}
+                    if retained.get('id') != winner['id'] or retained.get('decode_tok_s') != winner['decode_tok_s']:
+                        raise ValueError('Worker winner does not match the certified leaderboard')
             if digest := result.get('report_sha256'):
                 campaign_report(directory, campaign['campaign_id'], digest)
             return dict(result, best_candidate_id=winner['id'], best_decode_tok_s=winner['decode_tok_s'])
@@ -1700,23 +1754,25 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             else:
                 scheduled = await ctrl.run(task_id)
             outcome = scheduled['outcome']
-            if (outcome not in {'delivered', 'partial'} or scheduled.get('active_jobs')
-                    or scheduled.get('pending_attempts')
+            active = scheduled.get('active_jobs') or scheduled.get('pending_attempts')
+            if (outcome not in {'delivered', 'partial'} or active
                     or scheduled.get('paused') or scheduled.get('scheduler_end_record')):
                 unsettled = scheduler_failure(batch_id, scheduled)
-                if (scheduled.get('active_jobs') or scheduled.get('pending_attempts')
-                        or (not measured and not deliveries)):
+                if not managed and (active or (not measured and not deliveries)):
                     raise RuntimeError(unsettled)
             if measured:
                 batch['scheduler_outcome'] = 'unsettled' if unsettled else outcome
                 write_json(batch_path, batch)
+            elif active:
+                # A live batch may still be changing its custody records.
+                batch_deliveries = []
             else:
                 batch_deliveries = _delivery_sources(ctrl.store, task_id, scorecard=managed)
         finally:
             ctrl.store.close()
         if len(batch_deliveries) > delivery_count:
             raise ValueError('Scheduler exceeded the requested batch delivery budget')
-        if outcome == 'delivered' and not batch_deliveries:
+        if not managed and outcome == 'delivered' and not batch_deliveries:
             raise ValueError('Scheduler reported delivery without current Lab source custody')
         batch['run_id'] = handoff['run_id']
         if release:
@@ -1726,6 +1782,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             batch.update(task_id=task_id, admitted=admitted, **release_pins)
         if unsettled or outcome == 'partial':
             record_failure(batch, 'scheduler', 'unsettled' if unsettled else 'partial')
+        elif managed and len(batch_deliveries) < delivery_count:
+            record_failure(batch, 'scheduler', 'short')
         for row in batch_deliveries:
             if measured:
                 row['measurement_delivery'] = fresh_evidence.measurement_delivery(batch, row)
@@ -1749,6 +1807,25 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             provenance.append(batch)
         if unsettled:
             break
+    progress = {}
+    if managed:
+        if ready:
+            batch_failures.extend(dict(pending, phase='scheduler', reason='skipped') for pending, _, _ in ready)
+            write_json(directory / 'batch-failures.json', {'failures': batch_failures})
+        # Count source custody before build failures or identical launches reduce the leaderboard.
+        # A Planner timeout can be fully recovered by split batches.
+        progress = dict(requested_deliveries=count, actual_deliveries=len(deliveries),
+                        unsettled_batches=[row['batch_id'] for row in batch_failures if row['reason'] == 'unsettled'],
+                        batch_failures=[{key: row[key] for key in ('batch_id', 'phase', 'reason')}
+                                        for row in batch_failures])
+        if attempts.incomplete_delivery(progress):
+            failure = attempts.diagnostic('incomplete_delivery', 'factory')
+            if unsettled:
+                cause = attempts.failure_details(unsettled, stage='factory')
+                if not cause['error_id'].startswith('unclassified-'):
+                    failure = cause
+            failure['error'] = failure.pop('reason')
+            return dict(status='failed', wave_id=directory.name, **failure, **progress)
     if not deliveries and not measured:
         raise RuntimeError('No usable candidates survived batch admission; see retained batch and stage receipts')
     if len(deliveries) > count:
@@ -1797,7 +1874,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     try:
         handoff, board, contenders, dispatch = await asyncio.to_thread(
             bluezone_wave_dispatch.dispatch_wave, directory, inputs, gpus, deliveries, handoff,
-            release=release, fresh=fresh.identity if measured else None, retry_collection=True,
+            release=release, fresh=fresh.identity if measured else None, retry_collection=True, on_stage=on_stage,
         )
     except bluezone_wave_dispatch.WaveMeasurementError as exc:
         if managed and not measured:
@@ -1855,7 +1932,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                     await _qualify_managed_profile(campaign_store, spec, contender['task_id'], receipt['obs_id'])
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             write_json(directory / 'kernel-profile-unavailable.json', {'reason': sanitize(str(exc))[:300]})
-    return {**completion, **({'kernel_profiles': refs} if refs else {}),
+    return {**completion, **progress, **({'kernel_profiles': refs} if refs else {}),
             'winner': {**({'kernel_profile': winner_ref} if winner_ref else {}),
                        **({'cell': winner['cell'], 'quant': quant} if measured else {}),
                        **({'runtime': contender['runtime'], 'quant': quant} if managed else {}),
@@ -1894,6 +1971,9 @@ def main():
                 failure.update(evidence)
         failure['error'] = failure.pop('reason')
         write_json(output, dict(identity, status='failed', finished_at=time.time(), **failure))
+        return 1
+    if result['status'] == 'failed':
+        write_json(output, dict(result, **identity, finished_at=time.time()))
         return 1
     write_json(output, dict(result, **identity))
     return 0

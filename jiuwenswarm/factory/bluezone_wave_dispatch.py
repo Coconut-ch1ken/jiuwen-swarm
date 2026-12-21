@@ -14,6 +14,7 @@ import time
 from . import bluezone_resident, bluezone_screen, bluezone_wave_worker, contract_v2, gui_kernel_profile, gui_wave_lab
 from .contract import atomic_json
 from .gui_wave_executor import BLUEZONE, _ranked, _speed, campaign_report, read_object, write_json
+from .gui_wave_isolation import GpuLeaseBusy
 from .lab_agent import LabAgent
 from .lab_build import sha256_file
 from .lab_discord import DiscordReportNotifier, DiscordWebhookConfig
@@ -438,7 +439,8 @@ class _WaveRunner:
 
     gate_error = None
 
-    def __init__(self, manager, agent, directory, inputs, gpus, deliveries, handoff, release, fresh, seed):
+    def __init__(self, manager, agent, directory, inputs, gpus, deliveries, handoff, release, fresh, seed, wait):
+        self.wait = wait
         self.manager, self.agent = manager, agent
         self.directory, self.inputs, self.gpus = directory, inputs, gpus
         self.deliveries, self.handoff = deliveries, handoff
@@ -451,6 +453,7 @@ class _WaveRunner:
         self.outbox = DiscordNotificationOutbox(notifier, home)
 
     def __call__(self, job):
+        self.wait.finish()  # The dispatcher now holds both UUID locks.
         # A lost send or report response can follow a durable mailbox write.
         # Reconcile the same request without starting a second benchmark.
         if job.bluezone_collection_pending:
@@ -632,7 +635,7 @@ def dispatch_seed(directory, fresh, gpus, vram_limit, *, attempt_id=None):
 
 
 def dispatch_wave(directory, inputs, gpus, deliveries, handoff, *, release=None, fresh=None, seed=None,
-                  retry_collection=False):
+                  retry_collection=False, on_stage=None):
     """Queue a complete pair and collect only its verified result, including on replay."""
     if (handoff['campaign_id'] != directory.name or handoff['target_profile'] != BLUEZONE
             or handoff['gpu_ids'] != list(gpus) or len(gpus) != 2 or handoff['model'] != inputs['model'].name):
@@ -659,27 +662,39 @@ def dispatch_wave(directory, inputs, gpus, deliveries, handoff, *, release=None,
             bluezone_screen.launch(row['runtime'])
     with Store(directory / 'wave-lab') as store:
         factory, lab = _mailboxes(store.home)
+        wait = gui_wave_lab.GpuLeaseWait(on_stage)
         runner = _WaveRunner(LabManager(store, factory, route='mailbox'),
                              BluezoneWaveAgent(lab, name='bluezone-wave', kind='command', profile=BLUEZONE,
                                                state=store.home / 'wave-agent'),
-                             directory, inputs, gpus, deliveries, sanitize(handoff), release, fresh, seed)
+                             directory, inputs, gpus, deliveries, sanitize(handoff), release, fresh, seed, wait)
         dispatcher = _dispatcher(gpus, runner)
         job = dispatcher.enqueue(handoff['continuous_campaign_id'], directory.name, BLUEZONE, handoff['model'],
                                  dict(bluezone_wave_task=runner.wave_task_id, package_id=runner.package_id),
                                  required_gpus=2, idempotency_key=runner.wave_task_id)
         if job.state == 'failed' and job.bluezone_collection_pending:
             job = dispatcher.retry_bluezone_collection(job)
-        while job.state in ('queued', 'leased', 'running'):
-            dispatcher.dispatch_next(target_profile=BLUEZONE)
-            job = dispatcher.get_job(job.job_id)
-            if retry_collection and job.state == 'failed' and job.bluezone_collection_pending:
-                # Cockpit can collect again without restarting the worker or rerunning the Planner.
-                # Back off outside the leases and allow just one more collection cycle here.
-                retry_collection = False
-                time.sleep(4)
-                job = dispatcher.retry_bluezone_collection(job)
-            elif job.state in ('queued', 'leased', 'running'):
-                time.sleep(0.5)
+        try:
+            while job.state in ('queued', 'leased', 'running'):
+                try:
+                    dispatcher.dispatch_next(target_profile=BLUEZONE, raise_on_contention=True)
+                except GpuLeaseBusy as busy:
+                    wait.retry(busy)
+                    continue
+                job = dispatcher.get_job(job.job_id)
+                if retry_collection and job.state == 'failed' and job.bluezone_collection_pending:
+                    # Back off outside the leases and allow just one more collection cycle here.
+                    retry_collection = False
+                    time.sleep(4)
+                    job = dispatcher.retry_bluezone_collection(job)
+                elif job.state in ('queued', 'leased', 'running'):
+                    # Waiting behind another job does not start the physical lock timeout.
+                    wait.queued()
+                    time.sleep(0.5)
+        except GpuLeaseBusy:
+            dispatcher.abandon_bluezone_wave(runner.wave_task_id)
+            raise
+        finally:
+            wait.finish()
         if runner.gate_error:
             raise runner.gate_error
         if job.state == 'failed' and job.receipt and job.receipt.get('outcome') == 'failed':

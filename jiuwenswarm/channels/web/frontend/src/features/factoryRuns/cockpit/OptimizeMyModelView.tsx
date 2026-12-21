@@ -7,6 +7,7 @@ import {
   Play,
   Plug,
   Send,
+  Settings,
   ShieldCheck,
   Sparkles,
   Square,
@@ -16,7 +17,10 @@ import {
   cockpitApi,
   type CockpitModelCatalogPayload,
   type ContinuousRunCampaign,
+  type ModelProvidersSnapshot,
 } from './cockpitApi';
+import { cockpitHref } from '../softwareFactoryNav';
+import { activePoolSummary } from './modelSettingsModel';
 import { sortModelsForTargetProfile, type HardwareProfileId } from './cockpitModel';
 import {
   SIMPLE_BUDGET_PRESETS,
@@ -62,7 +66,23 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
   const { snapshot, loading, error: snapshotError, refresh } = useCockpitSnapshot();
   const [catalog, setCatalog] = useState<CockpitModelCatalogPayload | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [modelPool, setModelPool] = useState<ModelProvidersSnapshot | null>(null);
   const [plan, setPlan] = useState<SimpleOptimizationPlan>(() => defaultSimplePlan([], 'bluezone-sm89'));
+
+  useEffect(() => {
+    let active = true;
+    void cockpitApi
+      .getModelProviders()
+      .then((snap) => {
+        if (active) setModelPool(snap);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const poolSummary = useMemo(() => activePoolSummary(modelPool), [modelPool]);
   const [modelInitialized, setModelInitialized] = useState(false);
 
   const [chatInput, setChatInput] = useState('');
@@ -312,6 +332,45 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            onClick={() => {
+              window.location.hash = cockpitHref('settings');
+            }}
+            data-testid="optimize-model-settings-btn"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '6px 11px',
+              borderRadius: 8,
+              border: '1px solid #334155',
+              background: '#1e293b',
+              color: '#e2e8f0',
+              fontSize: 11.5,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+            title="Sign in to Codex or Gemini and select which account runs Software Factory"
+          >
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: '50%',
+                background: modelPool ? (poolSummary.activeReady ? '#10b981' : '#f59e0b') : '#94a3b8',
+              }}
+            />
+            <Settings size={12} aria-hidden />
+            <span>
+              {modelPool
+                ? poolSummary.activeReady
+                  ? `Settings · ${poolSummary.activeProvider === 'gemini' ? 'Gemini' : 'Codex'}`
+                  : 'Settings · Sign In'
+                : 'Settings'}
+            </span>
+          </button>
+
           <button
             type="button"
             onClick={() => setConnectLabOpen(true)}

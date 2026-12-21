@@ -99,6 +99,44 @@ def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier, bluezone_q2_model):
     return (directory, inputs, gpus, [delivery], handoff), calls
 
 
+@pytest.mark.parametrize('release_at_deadline', [True, False])
+def test_dispatch_retries_only_the_busy_pair_and_restores_lab_stage(wave, monkeypatch, release_at_deadline):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    args, calls = wave
+    dispatcher = default_dispatcher()
+    stages, sleeps = [], []
+
+    def wait(delay):
+        assert stages == ['lab_queued'] and not calls
+        assert 0 < delay <= 2 and sum(sleeps) + delay <= 60
+        status = dispatcher.status()
+        assert status['queue_depth'] == 1 and not status['active_leases']
+        with gui_wave_isolation.gpu_locks([GPU0]):
+            sleeps.append(delay)
+        if release_at_deadline and sum(sleeps) == 60:
+            holder.close()
+
+    def stage(name):
+        assert not calls  # The stage returns to Lab before the first build.
+        stages.append(name)
+
+    monkeypatch.setattr(gui_wave_lab, 'time', SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=wait))
+    with ExitStack() as holder:
+        holder.enter_context(gui_wave_isolation.gpu_locks([GPU1]))
+        if release_at_deadline:
+            dispatch_wave(*args, on_stage=stage)
+            assert calls.count('build') == 1
+        else:
+            with pytest.raises(gui_wave_isolation.GpuLeaseBusy) as exc:
+                dispatch_wave(*args, on_stage=stage)
+            assert exc.value.gpu == GPU1 and not calls
+    assert sum(sleeps) == 60 and stages == ['lab_queued', 'lab']
+    status = dispatcher.status()
+    assert status['queue_depth'] == 0 and not status['active_leases']
+
+
 def test_paired_wave_retains_verified_report_and_replays_without_execution(wave, tmp_path):
     args, calls = wave
     directory, inputs, gpus, deliveries, original = args
@@ -948,7 +986,8 @@ def test_release_window_failure_preserves_gate_reason(wave, monkeypatch):
     assert default_dispatcher().status()['active_leases'] == {}
 
 
-def test_cockpit_checks_report_against_attempt_and_leaderboard(wave, monkeypatch):
+@pytest.mark.parametrize('requested', [1, 2])
+def test_cockpit_checks_report_against_attempt_and_leaderboard(wave, monkeypatch, requested):
     import sys
 
     args, _ = wave
@@ -956,14 +995,15 @@ def test_cockpit_checks_report_against_attempt_and_leaderboard(wave, monkeypatch
     attempt = 'attempt-' + 'c' * 32
     args[-1]['attempt_id'] = attempt
     handoff, board, _, receipt = dispatch_wave(*args)
-    spec = dict(target_profile=BLUEZONE, iteration=1, attempt_id=attempt, deliveries_per_run=1)
+    spec = dict(target_profile=BLUEZONE, iteration=1, attempt_id=attempt, deliveries_per_run=requested)
     campaign = dict(campaign_id=handoff['continuous_campaign_id'])
     request = dict(spec, **campaign, wave_id=root.name, parent=None)
     gui_wave_executor.write_json(root / 'wave-request.json', request)
     delivery, = handoff['deliveries']
     winner = dict(gui_wave_executor._winner(handoff, board), runtime=delivery['runtime'],
                   base_commit=delivery['source']['base_commit'], head_tree=delivery['source']['head_tree'])
-    result = dict(request, status='completed', winner=winner, lab_dispatch=receipt, report_sha256=receipt['report_sha256'])
+    result = dict(request, status='completed', winner=winner, lab_dispatch=receipt, report_sha256=receipt['report_sha256'],
+                  requested_deliveries=requested, actual_deliveries=requested)
     # Isolate Cockpit's subprocess boundary from scheduling. Return the real Agent receipt.
     command = (sys.executable, '-c', 'import pathlib,sys; pathlib.Path(sys.argv[-1]).write_text(sys.argv[1])',
                json.dumps(result))
@@ -973,6 +1013,16 @@ def test_cockpit_checks_report_against_attempt_and_leaderboard(wave, monkeypatch
     def run():
         gui_wave_executor.write_json(root / 'wave-result.json', dict(status='awaiting_lifecycle', wave_id=root.name))
         return executor.run(campaign, 1, spec, command)
+
+    if requested == 2:
+        # The report is genuine, but the claimed second delivery has no retained source.
+        from jiuwenswarm.factory.gui_wave_attempts import WaveAttemptError
+
+        with pytest.raises(WaveAttemptError) as exc:
+            run()
+        assert exc.value.details['error_id'] == 'incomplete_delivery'
+        assert exc.value.progress['actual_deliveries'] == 1
+        return
 
     certified = run()
     assert certified['best_candidate_id'] == args[3][0]['id']

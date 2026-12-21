@@ -24,6 +24,7 @@ from referencing.exceptions import Unresolvable
 
 from .service import SubscriptionService
 from .transport import CodexError, agent_mode_enabled
+from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_PARALLEL_TOOL_CALLS = 8
@@ -82,9 +83,12 @@ def _validate_call(entry, schemas, selected):
 def _message(text, schemas, selected, required, *, allow_parallel=True):
     if not schemas:
         return {'role': 'assistant', 'content': text}, 'stop'
-    if text.startswith('```json\n') and text.rstrip().endswith('```'):
-        text = text.rstrip()[8:-3]
-    row = json.loads(text)
+    stripped = text.strip()
+    if stripped.startswith('```'):
+        fence_match = re.fullmatch(r'```(?:json)?\s*\r?\n(.*?)\r?\n```', stripped, flags=re.DOTALL | re.IGNORECASE)
+        if fence_match:
+            stripped = fence_match.group(1).strip()
+    row = json.loads(stripped)
     if not isinstance(row, dict):
         raise ValueError('Expected one reply object')
     if not required and set(row) == {'content'} and isinstance(row['content'], str) and row['content'].strip():
@@ -113,7 +117,7 @@ def _bridge_concurrency(explicit=None):
 
 
 def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=None, metered_pc=False,
-               observe_native=lambda _: None):
+               observe_native=lambda _: None, pool=None):
     """Translate a single completion into a text turn and return data for Jiuwen to act on."""
     from jsonschema import SchemaError
 
@@ -135,7 +139,31 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
 
     @app.get('/healthz')
     async def health():
-        return {'status': 'ready', 'model': model}
+        payload = {'status': 'ready', 'model': model}
+        if pool is not None:
+            payload['providers'] = ['codex', 'gemini']
+            payload['models'] = pool.accepted_models()
+        return payload
+
+    @app.get('/v1/models')
+    async def list_models(request: Request):
+        authorization = request.headers.get('authorization', '').encode()
+        if not hmac.compare_digest(authorization, f'Bearer {token}'.encode()):
+            return error(401, 'bridge_auth_required')
+        if pool is not None:
+            snap = await pool.snapshot()
+            data = [
+                {
+                    'id': row['id'],
+                    'object': 'model',
+                    'owned_by': row['provider'],
+                    'ready': row['ready'],
+                }
+                for row in snap['models']
+            ]
+        else:
+            data = [{'id': model, 'object': 'model', 'owned_by': 'codex', 'ready': True}]
+        return {'object': 'list', 'data': data}
 
     @app.post('/v1/chat/completions')
     async def complete(request: Request):
@@ -170,9 +198,21 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             raw.extend(block)
             if len(raw) > MAX_REQUEST_BYTES:
                 return reject_before_dispatch(413, 'request_too_large', 'bridge_request_rejected')
+        requested_model = model
         try:
             body = json.loads(raw)
-            if not isinstance(body, dict) or body.get('model') != model or body.get('stream') or body.get('n', 1) != 1:
+            if not isinstance(body, dict) or body.get('stream') or body.get('n', 1) != 1:
+                raise ValueError('Unsupported completion request')
+            req_model = body.get('model')
+            if pool is not None:
+                if not isinstance(req_model, str) or not req_model.strip():
+                    raise ValueError('Unsupported completion request')
+                req_model = req_model.strip()
+                allowed_models = set(pool.accepted_models()) | {model}
+                if req_model not in allowed_models and not req_model.lower().startswith(('gemini-', 'gemini/', 'gpt-', 'codex/')):
+                    raise ValueError('Unsupported completion request')
+                requested_model = req_model
+            elif req_model != model:
                 raise ValueError('Unsupported completion request')
             messages = body.get('messages')
             if not isinstance(messages, list) or not messages or any(
@@ -217,12 +257,14 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             'tool_choice': selected or ('required' if required else 'auto' if schemas else 'none'),
             'parallel_tool_calls': allow_parallel,
         }, ensure_ascii=False)
-        invoke_kwargs = {'model': model, 'system': system, 'timeout_s': provider_timeout}
+        invoke_kwargs = {'model': requested_model, 'system': system, 'timeout_s': provider_timeout}
         signature=inspect.signature(invoke).parameters
         if metered_pc and 'wire_id' in signature:
             invoke_kwargs['wire_id'] = request_id
         if 'deny_native_tools' in signature:
             invoke_kwargs['deny_native_tools'] = True
+        provider_used = 'codex'
+        effective_model = requested_model
         try:
             max_attempts = 1 if metered_pc else max(1, int(os.environ.get('FACTORY_BRIDGE_RETRIES', '3')))
             for attempt in range(1, max_attempts + 1):
@@ -232,7 +274,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                             started = time.monotonic()
                             reply = await invoke(prompt, **invoke_kwargs)
                     break
-                except CodexError as exc:
+                except (CodexError, GeminiCliError) as exc:
                     if str(exc) in {'TURN_FAILED', 'TRANSPORT_ERROR', 'RUNTIME_TIMEOUT'} and attempt < max_attempts:
                         await asyncio.sleep(2 * attempt)
                         continue
@@ -252,14 +294,17 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             if metered_pc and ('prompt_tokens_details' not in tokens or not tokens['prompt_tokens']):
                 tokens = {}
                 raise CodexError('UNCONFIRMED_USAGE')
-            if reply.get('identity', {}).get('effective') != model:
+            identity = reply.get('identity') or {}
+            effective_model = str(identity.get('effective') or requested_model)
+            provider_used = str(identity.get('provider') or provider_used)
+            if pool is None and identity.get('effective') != requested_model:
                 raise ValueError('Model identity mismatch')
             text = reply.get('text')
             if not isinstance(text, str) or not text.strip():
                 raise ValueError('Empty model reply')
             message, finish = _message(text.strip(), schemas, selected, required, allow_parallel=allow_parallel)
             tool_call_count = len(message.get('tool_calls') or ())
-            result = {'id': request_id, 'object': 'chat.completion', 'created': int(time.time()), 'model': model,
+            result = {'id': request_id, 'object': 'chat.completion', 'created': int(time.time()), 'model': effective_model,
                       'choices': [{'index': 0, 'message': message, 'finish_reason': finish}]}
             if tokens.keys() >= {'prompt_tokens', 'completion_tokens'}:
                 result['usage'] = dict(tokens, total_tokens=tokens['prompt_tokens'] + tokens['completion_tokens'])
@@ -277,7 +322,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             outcome = 'not_dispatched:' + proof
             started = None
             return result
-        except CodexError as exc:
+        except (CodexError, GeminiCliError) as exc:
             if str(exc) == 'RUNTIME_TIMEOUT':
                 outcome = 'timeout'
                 return error(504, 'model_deadline_exceeded')
@@ -286,6 +331,8 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                 diagnostic = getattr(exc, 'diagnostic_class', '')
                 if re.fullmatch('[a-z0-9_]{1,48}', diagnostic):
                     outcome += ':' + diagnostic
+            if str(exc) == 'QUOTA_DEPLETED':
+                return error(429, 'model_quota_depleted')
             return error(502, 'model_transport_failed')
         except (ValueError, ValidationError, Unresolvable):
             outcome = 'invalid_reply'
@@ -293,7 +340,8 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             return error(502, 'invalid_model_reply', **receipt)
         finally:
             ended = time.monotonic()
-            observe({'request_id': request_id, 'model': model, 'outcome': outcome, 'tokens': tokens,
+            observe({'request_id': request_id, 'model': effective_model, 'provider': provider_used,
+                     'outcome': outcome, 'tokens': tokens,
                      'tool_call_count': tool_call_count,
                      'queue_ms': round(((started if started is not None else ended) - queued) * 1000),
                      'model_ms': round((ended - started) * 1000) if started is not None else None,
@@ -378,11 +426,16 @@ def main():
     parser.add_argument('--native-receipts', type=Path)
     parser.add_argument('--catalog-receipt', type=Path)
     parser.add_argument('--concurrency', type=int, default=None)
+    parser.add_argument('--enable-pool', action='store_true',
+                        help='Enable multi-provider model pool (Codex CLI + Gemini CLI) on this bridge')
+    parser.add_argument('--pool-root', type=Path, default=None,
+                        help='Root directory for multi-provider pool routing.json and Gemini profile')
     args = parser.parse_args()
     if agent_mode_enabled():
         parser.error('The model bridge requires Codex native agent mode to be disabled')
     token = args.token_file.read_text(encoding='utf-8').strip()
     native_path = args.native_receipts
+    pool_service = None
     if args.pc_subscription:
         native_path = native_path or args.timings.with_suffix('.native.jsonl')
         if not args.stdio:
@@ -401,6 +454,14 @@ def main():
         if receipt != {'model': args.model, 'present': True}:
             parser.error('Pinned model is absent from the PC Codex CLI catalog')
         invoke = partial(invoke_pc_subscription,native_receipts=native_path)
+    elif args.enable_pool or args.pool_root is not None:
+        from jiuwenswarm.server.runtime.model_pool import ModelPoolService
+        pool_service = ModelPoolService(
+            root=args.pool_root or args.profile.parent / 'model-pool',
+            codex_service=SubscriptionService(args.profile),
+            codex_profile_dir=args.profile,
+        )
+        invoke = pool_service.invoke_governed
     else:
         invoke = SubscriptionService(args.profile).invoke_governed
 
@@ -416,7 +477,8 @@ def main():
                 os.fsync(stream.fileno())
 
     app = create_app(invoke, model=args.model, token=token, observe=observe,
-                     max_concurrency=args.concurrency, metered_pc=args.pc_subscription, observe_native=observe_native)
+                     max_concurrency=args.concurrency, metered_pc=args.pc_subscription,
+                     observe_native=observe_native, pool=pool_service)
     if args.stdio:
         asyncio.run(_serve_stdio(app))
     else:

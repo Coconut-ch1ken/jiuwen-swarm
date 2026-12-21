@@ -515,7 +515,7 @@ class HeterogeneousLabDispatcher:
                     updated = observed
         return updated
 
-    def dispatch_next(self, *, target_profile=None) -> LabJob | None:
+    def dispatch_next(self, *, target_profile=None, raise_on_contention=False) -> LabJob | None:
         """Collect active work and submit one eligible job in priority/FIFO order.
 
         Setting target_profile restricts both polling and submission to that profile.
@@ -534,6 +534,9 @@ class HeterogeneousLabDispatcher:
                 observed, busy = self._operate(job, backend, fresh=True)
             if busy is None:
                 return observed
+            if raise_on_contention:
+                # The job is queued again and both the physical and database leases have been released.
+                raise GpuLeaseBusy(busy)
             unavailable.setdefault(job.target_profile, set()).add(busy)
 
     def status(self) -> dict:

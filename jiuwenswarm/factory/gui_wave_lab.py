@@ -1,5 +1,6 @@
 """Bluezone's paired, two-tier greedy parity and throughput measurements."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 import ctypes
 import json
 import math
@@ -13,7 +14,7 @@ from threading import Event, Thread
 from pathlib import Path
 
 from .capability_capsules.cuda_op_timer.run import _fetch
-from .gui_wave_isolation import gpu_locks, lab_python
+from .gui_wave_isolation import GpuLeaseBusy, gpu_locks, lab_python
 from . import bluezone_screen as screening
 
 PORT = 5175
@@ -327,8 +328,58 @@ def validate_fresh_samples(samples, tier, peak, budget):
                 raise ValueError(f'Bluezone Tier-{tier} device receipt has invalid native samples for {workload}')
 
 
+class GpuLeaseWait:
+    """Share the physical GPU retry budget between queued and direct Lab entry."""
+
+    def __init__(self, on_stage):
+        self.on_stage = on_stage
+        self.waiting = False
+        self.deadline = None
+        self.delay = 0.25
+
+    def queued(self):
+        if not self.waiting and self.on_stage is not None:
+            self.on_stage('lab_queued')
+        self.waiting = True
+
+    def retry(self, busy):
+        if self.deadline is None:
+            self.deadline = time.monotonic() + 60
+        self.queued()
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise busy
+        # A lock can clear during the last sleep. Attempt acquisition once more on wake.
+        time.sleep(min(self.delay, remaining))
+        self.delay = min(self.delay * 2, 2)
+
+    def finish(self):
+        if self.waiting and self.on_stage is not None:
+            self.on_stage('lab')
+        self.waiting = False
+        self.deadline = None
+        self.delay = 0.25
+
+
+@contextmanager
+def _lab_gpu_locks(gpus, on_stage):
+    """Retry only acquisition of the full pair, never the measurement body."""
+    wait = GpuLeaseWait(on_stage)
+    with ExitStack() as leases:
+        try:
+            while True:
+                try:
+                    leases.enter_context(gpu_locks(gpus))
+                    break
+                except GpuLeaseBusy as busy:
+                    wait.retry(busy)
+        finally:
+            wait.finish()
+        yield
+
+
 def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, fresh=None, checkpoint=None,
-              fast_screen=False, resident=False):
+              fast_screen=False, resident=False, on_stage=None):
     from . import bluezone_resident
     from .bluezone_runtime import cuda_library_manifest, verify_libraries, verify_trace
     from .gui_wave_executor import write_json
@@ -484,7 +535,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     candidates = {row['id']: row for row in contenders}
     # bwrap --die-with-parent follows its spawning thread. Close the resident
     # children before the pool threads exit, and release both GPU leases last.
-    with (gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool,
+    with (_lab_gpu_locks(gpus, on_stage), ThreadPoolExecutor(max_workers=2) as pool,
           bluezone_resident.sessions(gpus, resident) as sessions):
         if managed_runtime and (len(candidates) != len(contenders) or stock['id'] in candidates):
             raise ValueError('Duplicate Bluezone candidate identity')

@@ -104,6 +104,7 @@ class FactoryCockpitService:
         rsi_adapter: RsiBridgeAdapter | None = None,
         slot_registry: SlotRegistry | None = None,
         wave_executor: Any = None,
+        model_pool: Any = None,
     ):
         self.factory_adapter = FactoryLoopAdapter(
             intent_service=intent_service,
@@ -125,6 +126,158 @@ class FactoryCockpitService:
             slot_registry=self.slot_registry,
             continuous_controller=self.continuous_controller,
         )
+        self._model_pool = model_pool
+
+    def _get_model_pool(self):
+        if self._model_pool is None:
+            from jiuwenswarm.server.runtime.model_pool import get_model_pool_service
+            self._model_pool = get_model_pool_service()
+        return self._model_pool
+
+    def _sanitize_provider_payload(self, payload: dict[str, Any], *, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+        from jiuwenswarm.server.runtime.model_pool import safe_provider_auth_url
+
+        preserved_urls: dict[str, str] = {}
+
+        def _capture_providers(container: Any, prefix: str) -> None:
+            if isinstance(container, dict):
+                for prov, row in container.items():
+                    if isinstance(row, dict):
+                        safe_url = safe_provider_auth_url(str(prov), row.get('auth_url'))
+                        if safe_url:
+                            preserved_urls[f'{prefix}.{prov}'] = safe_url
+
+        _capture_providers(payload.get('providers'), 'providers')
+        if isinstance(payload.get('snapshot'), dict):
+            _capture_providers(payload['snapshot'].get('providers'), 'snapshot.providers')
+        if isinstance(payload.get('status'), dict):
+            prov = str(payload.get('provider') or payload['status'].get('provider') or '')
+            safe_url = safe_provider_auth_url(prov, payload['status'].get('auth_url'))
+            if safe_url:
+                preserved_urls['status'] = safe_url
+
+        cleaned = public_cockpit_value(payload, extra_secrets=(*self._secrets(), *extra_secrets))
+        if isinstance(cleaned, dict):
+            for container, prefix in (
+                (cleaned.get('providers'), 'providers'),
+                (cleaned['snapshot'].get('providers') if isinstance(cleaned.get('snapshot'), dict) else None, 'snapshot.providers'),
+            ):
+                if isinstance(container, dict):
+                    for prov, row in container.items():
+                        key = f'{prefix}.{prov}'
+                        if isinstance(row, dict) and key in preserved_urls:
+                            row['auth_url'] = preserved_urls[key]
+            if isinstance(cleaned.get('status'), dict) and 'status' in preserved_urls:
+                cleaned['status']['auth_url'] = preserved_urls['status']
+        return cleaned
+
+    async def model_providers_snapshot(self) -> dict[str, Any]:
+        snap = await self._get_model_pool().snapshot()
+        return self._sanitize_provider_payload(snap)
+
+    async def model_provider_login(self, provider: str) -> dict[str, Any]:
+        from jiuwenswarm.server.runtime.codex_subscription.transport import CodexError
+        from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
+
+        try:
+            res = await self._get_model_pool().login(provider)
+            return self._sanitize_provider_payload(res)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except (CodexError, GeminiCliError) as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    async def model_provider_complete_login(self, provider: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
+
+        code = str(payload.get('code') or payload.get('callback_url') or '').strip()
+        attempt_id = str(payload.get('login_attempt_id') or '').strip() or None
+        if not code:
+            raise HTTPException(400, 'Authorization code or callback URL is required.')
+        try:
+            res = await self._get_model_pool().complete_login(provider, code, login_attempt_id=attempt_id)
+            return self._sanitize_provider_payload(res, extra_secrets=(code,))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except GeminiCliError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    async def model_provider_cancel_login(self, provider: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from jiuwenswarm.server.runtime.codex_subscription.transport import CodexError
+        from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
+
+        attempt_id = str(payload.get('login_attempt_id') or '').strip() or None
+        try:
+            res = await self._get_model_pool().cancel_login(provider, login_attempt_id=attempt_id)
+            return self._sanitize_provider_payload(res)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except (CodexError, GeminiCliError) as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    async def model_provider_logout(self, provider: str) -> dict[str, Any]:
+        from jiuwenswarm.server.runtime.codex_subscription.transport import CodexError
+        from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
+
+        try:
+            res = await self._get_model_pool().logout(provider)
+            return self._sanitize_provider_payload(res)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except (CodexError, GeminiCliError) as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    async def model_provider_set_api_key(self, provider: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
+
+        raw_key = str(payload.get('api_key') or '').strip()
+        if not raw_key:
+            raise HTTPException(400, 'api_key is required.')
+        try:
+            res = await self._get_model_pool().set_api_key(provider, raw_key)
+            return self._sanitize_provider_payload(res, extra_secrets=(raw_key,))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except GeminiCliError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    async def model_provider_test(self, provider: str, payload: dict[str, Any]) -> dict[str, Any]:
+        model = str(payload.get('model') or '').strip() or None
+        try:
+            res = await self._get_model_pool().test_provider(provider, model=model)
+            return self._sanitize_provider_payload(res)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    async def model_providers_save_routing(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            routing = self._get_model_pool().save_routing(payload)
+            default_model = str(routing.get('default_model') or '').strip()
+            role_models = routing.get('role_models') if isinstance(routing.get('role_models'), dict) else {}
+            if default_model:
+                for env_key in (
+                    'FACTORY_AGENT_MODEL',
+                    'FACTORY_ACTOR_MODEL',
+                    'FACTORY_INTENT_MODEL',
+                    'FACTORY_PLANNER_MODEL',
+                    'FACTORY_SCHEDULER_MODEL',
+                    'FACTORY_REVIEW_MODEL',
+                ):
+                    os.environ[env_key] = default_model
+            for role_key, env_key in (
+                ('intent', 'FACTORY_INTENT_MODEL'),
+                ('planner', 'FACTORY_PLANNER_MODEL'),
+                ('scheduler', 'FACTORY_SCHEDULER_MODEL'),
+                ('actor', 'FACTORY_ACTOR_MODEL'),
+                ('reviewer', 'FACTORY_REVIEW_MODEL'),
+            ):
+                val = str(role_models.get(role_key) or '').strip()
+                if val:
+                    os.environ[env_key] = val
+            snap = await self._get_model_pool().snapshot()
+            return self._sanitize_provider_payload({'ok': True, 'routing': routing, 'snapshot': snap})
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
 
     def _secrets(self) -> tuple[str, ...]:
         return (*self.lab_adapter.secrets(), *self.rsi_adapter.secrets())
@@ -729,6 +882,50 @@ def attach_cockpit_routes(
         check_origin(request)
         payload = await _read_optional_json(request, max_bytes=8192)
         return await call(resolved_service.save_remote_lab_config, payload)
+
+    @app.get(PREFIX + '/model-providers')
+    async def cockpit_model_providers():
+        return await resolved_service.model_providers_snapshot()
+
+    @app.post(PREFIX + '/model-providers/routing')
+    async def cockpit_model_providers_routing(request: Request):
+        check_origin(request)
+        payload = await _read_optional_json(request, max_bytes=8192)
+        return await resolved_service.model_providers_save_routing(payload)
+
+    @app.post(PREFIX + '/model-providers/{provider}/login')
+    async def cockpit_model_provider_login(provider: str, request: Request):
+        check_origin(request)
+        return await resolved_service.model_provider_login(provider)
+
+    @app.post(PREFIX + '/model-providers/{provider}/complete')
+    async def cockpit_model_provider_complete(provider: str, request: Request):
+        check_origin(request)
+        payload = await _read_optional_json(request, max_bytes=4096)
+        return await resolved_service.model_provider_complete_login(provider, payload)
+
+    @app.post(PREFIX + '/model-providers/{provider}/cancel')
+    async def cockpit_model_provider_cancel(provider: str, request: Request):
+        check_origin(request)
+        payload = await _read_optional_json(request, max_bytes=4096)
+        return await resolved_service.model_provider_cancel_login(provider, payload)
+
+    @app.post(PREFIX + '/model-providers/{provider}/logout')
+    async def cockpit_model_provider_logout(provider: str, request: Request):
+        check_origin(request)
+        return await resolved_service.model_provider_logout(provider)
+
+    @app.post(PREFIX + '/model-providers/{provider}/api-key')
+    async def cockpit_model_provider_api_key(provider: str, request: Request):
+        check_origin(request)
+        payload = await _read_optional_json(request, max_bytes=4096)
+        return await resolved_service.model_provider_set_api_key(provider, payload)
+
+    @app.post(PREFIX + '/model-providers/{provider}/test')
+    async def cockpit_model_provider_test(provider: str, request: Request):
+        check_origin(request)
+        payload = await _read_optional_json(request, max_bytes=4096)
+        return await resolved_service.model_provider_test(provider, payload)
 
     app.state.factory_cockpit_service = resolved_service
     return resolved_service

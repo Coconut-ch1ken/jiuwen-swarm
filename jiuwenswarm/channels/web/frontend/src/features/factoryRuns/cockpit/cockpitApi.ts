@@ -496,7 +496,7 @@ export interface ContinuousRunIteration {
 const attemptStatuses = [
   'running', 'awaiting_lifecycle', 'completed', 'failed', 'abandoned', 'superseded', 'incomplete',
 ] as const;
-const attemptStages = ['setup', 'source', 'intent', 'planner', 'factory', 'lab', 'worker'] as const;
+const attemptStages = ['setup', 'source', 'intent', 'planner', 'factory', 'lab_queued', 'lab', 'worker'] as const;
 
 const stageStatuses = ['running', 'succeeded', 'failed', 'rejected', 'awaiting_cc'] as const;
 
@@ -564,6 +564,10 @@ export interface ContinuousRunCampaign {
   completed_iterations: number;
   report_sha256?: string | null;
   error?: string | null;
+  requested_deliveries?: number;
+  actual_deliveries?: number;
+  unsettled_batches?: string[];
+  batch_failures?: { batch_id: string; phase: 'planner' | 'scheduler'; reason: string }[];
   batch_progress?: ContinuousRunBatchProgress | null;
   bridge_diagnostic?: ModelBridgeDiagnostic | null;
   stop_after_current: boolean;
@@ -637,6 +641,81 @@ export interface RemoteLabConfig {
   has_token: boolean;
   model_endpoint: string;
   review_model: string;
+}
+
+export type ModelProviderId = 'codex' | 'gemini';
+
+export interface ModelProviderStatus {
+  provider: ModelProviderId;
+  display_name: string;
+  enabled: boolean;
+  installed: boolean;
+  cli_version: string | null;
+  state: 'ready' | 'signing_in' | 'signed_out' | 'cli_missing' | 'unavailable' | string;
+  auth_mode: 'oauth' | 'api_key' | 'vertex' | 'none' | string;
+  auth_source?: string;
+  logged_in: boolean;
+  account_hint: string | null;
+  key_hint: string | null;
+  login_attempt_id: string | null;
+  auth_url: string | null;
+  user_code?: string | null;
+  error: string | null;
+  quota_status: 'ok' | 'depleted' | 'unknown' | string;
+  models: string[];
+  owned_by_bridge?: boolean;
+}
+
+export interface ModelPoolModelEntry {
+  id: string;
+  provider: ModelProviderId;
+  ready: boolean;
+  state: string;
+}
+
+export interface ModelPoolRoutingConfig {
+  default_provider: ModelProviderId;
+  default_model: string;
+  failover_enabled: boolean;
+  role_models: Record<string, string>;
+  gemini_models: string[];
+  codex_models: string[];
+}
+
+export interface ModelProvidersSnapshot {
+  schema: string;
+  providers: Record<ModelProviderId, ModelProviderStatus>;
+  models: ModelPoolModelEntry[];
+  routing: ModelPoolRoutingConfig;
+  summary: {
+    ready_count: number;
+    total_count: number;
+    active_default_provider: ModelProviderId;
+    active_default_model: string;
+    failover_enabled: boolean;
+  };
+}
+
+export interface ModelProviderActionResult {
+  ok: boolean;
+  status: number;
+  provider?: ModelProviderId;
+  providerStatus?: Partial<ModelProviderStatus>;
+  detail?: string;
+  readOnly?: boolean;
+}
+
+export interface ModelProviderTestResult {
+  ok: boolean;
+  provider: ModelProviderId;
+  model: string;
+  latency_ms?: number;
+  auth_mode?: string;
+  reply_preview?: string | null;
+  error_code?: string | null;
+  detail?: string | null;
+  remediation?: string | null;
+  readOnly?: boolean;
 }
 
 export interface RemoteLabTestResult {
@@ -1585,6 +1664,208 @@ export const cockpitApi = {
         status: 0,
         detail: 'Could not reach the local Cockpit server to save settings.',
       };
+    }
+  },
+
+  async getModelProviders(): Promise<ModelProvidersSnapshot> {
+    return fetchJson<ModelProvidersSnapshot>('/api/factory/cockpit/model-providers');
+  },
+
+  async loginModelProvider(provider: ModelProviderId): Promise<ModelProviderActionResult> {
+    try {
+      const resp = await fetch(apiUrl(`/api/factory/cockpit/model-providers/${provider}/login`), {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      const body = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        status?: Partial<ModelProviderStatus>;
+        detail?: string;
+      };
+      if (resp.status === 401 || resp.status === 403) {
+        return {
+          ok: false,
+          status: resp.status,
+          readOnly: true,
+          detail:
+            body.detail ||
+            'Account sign-in is disabled on read-only preview ports. Open the writable operator Cockpit to sign in.',
+        };
+      }
+      if (!resp.ok) {
+        return {
+          ok: false,
+          status: resp.status,
+          detail: body.detail || `Could not start ${provider} sign-in (HTTP ${resp.status}).`,
+        };
+      }
+      return { ok: true, status: resp.status, provider, providerStatus: body.status };
+    } catch {
+      return { ok: false, status: 0, detail: 'Could not reach the Cockpit server to start sign-in.' };
+    }
+  },
+
+  async completeModelProviderLogin(
+    provider: ModelProviderId,
+    payload: { code: string; login_attempt_id?: string | null },
+  ): Promise<ModelProviderActionResult> {
+    try {
+      const resp = await fetch(apiUrl(`/api/factory/cockpit/model-providers/${provider}/complete`), {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const body = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        status?: Partial<ModelProviderStatus>;
+        detail?: string;
+      };
+      if (resp.status === 401 || resp.status === 403) {
+        return { ok: false, status: resp.status, readOnly: true, detail: body.detail || 'Read-only Cockpit cannot save credentials.' };
+      }
+      if (!resp.ok) {
+        return { ok: false, status: resp.status, detail: body.detail || `Could not finish sign-in (HTTP ${resp.status}).` };
+      }
+      return { ok: true, status: resp.status, provider, providerStatus: body.status };
+    } catch {
+      return { ok: false, status: 0, detail: 'Could not reach the Cockpit server to finish sign-in.' };
+    }
+  },
+
+  async cancelModelProviderLogin(
+    provider: ModelProviderId,
+    loginAttemptId?: string | null,
+  ): Promise<ModelProviderActionResult> {
+    try {
+      const resp = await fetch(apiUrl(`/api/factory/cockpit/model-providers/${provider}/cancel`), {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify(loginAttemptId ? { login_attempt_id: loginAttemptId } : {}),
+      });
+      const body = (await resp.json().catch(() => ({}))) as { status?: Partial<ModelProviderStatus>; detail?: string };
+      if (!resp.ok) {
+        return { ok: false, status: resp.status, readOnly: resp.status === 403, detail: body.detail || `Cancel failed (HTTP ${resp.status}).` };
+      }
+      return { ok: true, status: resp.status, provider, providerStatus: body.status };
+    } catch {
+      return { ok: false, status: 0, detail: 'Could not reach the Cockpit server.' };
+    }
+  },
+
+  async logoutModelProvider(provider: ModelProviderId): Promise<ModelProviderActionResult> {
+    try {
+      const resp = await fetch(apiUrl(`/api/factory/cockpit/model-providers/${provider}/logout`), {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      const body = (await resp.json().catch(() => ({}))) as { status?: Partial<ModelProviderStatus>; detail?: string };
+      if (!resp.ok) {
+        return { ok: false, status: resp.status, readOnly: resp.status === 403, detail: body.detail || `Sign out failed (HTTP ${resp.status}).` };
+      }
+      return { ok: true, status: resp.status, provider, providerStatus: body.status };
+    } catch {
+      return { ok: false, status: 0, detail: 'Could not reach the Cockpit server to sign out.' };
+    }
+  },
+
+  async saveModelProviderApiKey(provider: ModelProviderId, apiKey: string): Promise<ModelProviderActionResult> {
+    try {
+      const resp = await fetch(apiUrl(`/api/factory/cockpit/model-providers/${provider}/api-key`), {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_key: apiKey }),
+      });
+      const body = (await resp.json().catch(() => ({}))) as { status?: Partial<ModelProviderStatus>; detail?: string };
+      if (resp.status === 401 || resp.status === 403) {
+        return {
+          ok: false,
+          status: resp.status,
+          readOnly: true,
+          detail: body.detail || 'Saving API keys is disabled on read-only preview ports.',
+        };
+      }
+      if (!resp.ok) {
+        return { ok: false, status: resp.status, detail: body.detail || `Could not save API key (HTTP ${resp.status}).` };
+      }
+      return { ok: true, status: resp.status, provider, providerStatus: body.status };
+    } catch {
+      return { ok: false, status: 0, detail: 'Could not reach the Cockpit server to save API key.' };
+    }
+  },
+
+  async testModelProvider(provider: ModelProviderId, model?: string): Promise<ModelProviderTestResult> {
+    try {
+      const resp = await fetch(apiUrl(`/api/factory/cockpit/model-providers/${provider}/test`), {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify(model ? { model } : {}),
+      });
+      const body = (await resp.json().catch(() => ({}))) as ModelProviderTestResult & { detail?: string };
+      if (resp.status === 401 || resp.status === 403) {
+        return {
+          ok: false,
+          provider,
+          model: model || '',
+          readOnly: true,
+          error_code: 'READ_ONLY',
+          detail: body.detail || 'Connection testing is disabled on read-only preview ports.',
+          remediation: 'Open the writable operator Cockpit (--allow-writes) to run live account probes.',
+        };
+      }
+      if (!resp.ok) {
+        return {
+          ok: false,
+          provider,
+          model: model || '',
+          error_code: `HTTP_${resp.status}`,
+          detail: body.detail || `Test failed (HTTP ${resp.status}).`,
+        };
+      }
+      return body;
+    } catch {
+      return {
+        ok: false,
+        provider,
+        model: model || '',
+        error_code: 'UNREACHABLE',
+        detail: 'Could not reach the Cockpit server to test this account.',
+      };
+    }
+  },
+
+  async saveModelProvidersRouting(payload: {
+    default_provider?: ModelProviderId;
+    default_model?: string;
+    failover_enabled?: boolean;
+    role_models?: Record<string, string>;
+  }): Promise<{ ok: boolean; status: number; snapshot?: ModelProvidersSnapshot; detail?: string; readOnly?: boolean }> {
+    try {
+      const resp = await fetch(apiUrl('/api/factory/cockpit/model-providers/routing'), {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const body = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        snapshot?: ModelProvidersSnapshot;
+        detail?: string;
+      };
+      if (resp.status === 401 || resp.status === 403) {
+        return {
+          ok: false,
+          status: resp.status,
+          readOnly: true,
+          detail: body.detail || 'Changing the active model is disabled on read-only preview ports.',
+        };
+      }
+      if (!resp.ok) {
+        return { ok: false, status: resp.status, detail: body.detail || `Could not save model choice (HTTP ${resp.status}).` };
+      }
+      return { ok: true, status: resp.status, snapshot: body.snapshot };
+    } catch {
+      return { ok: false, status: 0, detail: 'Could not reach the Cockpit server to save routing.' };
     }
   },
 };

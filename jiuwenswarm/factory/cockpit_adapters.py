@@ -4623,6 +4623,8 @@ class ContinuousRunController:
                     it.pop('lifecycle_blockers', None)
                     it.pop('plan_id', None)
                 camp['current_iteration'] = idx
+                for key in attempts.DELIVERY_FIELDS:
+                    camp.pop(key, None)
                 if command:
                     from .gui_wave_executor import wave_id
                     camp['wave_id'] = it['wave_id'] = wave_id(campaign_id, idx)
@@ -4665,7 +4667,13 @@ class ContinuousRunController:
             try:
                 outcome = (self._wave_executor.run(camp_copy, idx, spec, command)
                            if command else runner(camp_copy, idx, spec)) or {}
-                if outcome.get('status') == 'failed':
+                progress = attempts.delivery_progress(outcome, f'gui-wave-{campaign_id}-iter{idx}',
+                                                      spec['deliveries_per_run'])
+                if (outcome.get('status') in ('partial', 'paused', 'unsettled')
+                        or attempts.incomplete_delivery(progress)):
+                    raise attempts.WaveAttemptError(attempts.diagnostic('incomplete_delivery', 'factory'),
+                                                    progress=progress)
+                if outcome.get('status') == 'failed' or outcome.get('error'):
                     raise RuntimeError(outcome.get('error') or outcome.get('note') or 'Wave failed')
                 if camp_copy.get('release_gate'):
                     from .release_gate.contract import GateError
@@ -4684,6 +4692,8 @@ class ContinuousRunController:
                         it = camp['iterations'][idx - 1]
                         it['status'] = 'failed'
                         it['finished_at'] = time.time()
+                        if isinstance(exc, attempts.WaveAttemptError):
+                            camp.update(exc.progress)
                         if command:
                             it['note'] = attempts.record_exception(camp, exc, it['finished_at'])
                         else:
@@ -4703,6 +4713,7 @@ class ContinuousRunController:
                 if camp is None:
                     return
                 it = camp['iterations'][idx - 1]
+                camp.update(progress)
                 it['status'] = str(outcome.get('status') or 'completed')
                 if it['status'] == 'awaiting_lifecycle':
                     it['note'] = 'Waiting for an eligible release' if command else str(outcome['note'])[:240]

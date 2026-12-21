@@ -15,6 +15,13 @@ import {
   parseOptimizeChatMessage,
 } from '../node_modules/.cache/cockpit-day5/cockpit/optimizeModel.mjs';
 import {
+  activePoolSummary,
+  defaultModelForProvider,
+  providerBadgeSpec,
+  providerDisplayTitle,
+  providerErrorHint,
+} from '../node_modules/.cache/cockpit-day5/cockpit/modelSettingsModel.mjs';
+import {
   DIMENSION_META,
   DIMENSION_ORDER,
   DUAL_ROOFLINE_BOUNDS,
@@ -722,6 +729,29 @@ test('issues #453, #459, #471: human-readable IDs, TaskGraph layout, default pro
   assert.equal(sortedBz.at(-1).model_id, 'model/lfm2.5-350m');
 });
 
+test('issue #488 shows a GPU wait and reports incomplete delivery counts', () => {
+  const campaign = {
+    status: 'running',
+    current_iteration: 1,
+    iterations_k: 2,
+    wave_attempts: [{ stage: 'lab_queued' }],
+  };
+  const waiting = deriveSimpleProgressState(campaign);
+  assert.equal(waiting.headline, 'Waiting for GPUs');
+  assert.equal(waiting.isRunning, true);
+  assert.equal(waiting.activeStepIndex, 2);
+  const failed = deriveSimpleProgressState({
+    ...campaign,
+    status: 'failed',
+    wave_attempts: [{ stage: 'factory' }],
+    error: 'Model endpoint unavailable.',
+    actual_deliveries: 8,
+    requested_deliveries: 16,
+  });
+  assert.equal(failed.isRunning, false);
+  assert.match(failed.detail, /8 of 16 candidates delivered.*Model endpoint unavailable/);
+});
+
 test('issue #477: Simple 3-Step Optimize My Model routes, chat intent intake, clarification, progress, and results', () => {
   assert.equal(optimizeHref(), '#factory/optimize');
   assert.deepEqual(readFactoryEntry('#factory/optimize'), { view: 'optimize' });
@@ -968,4 +998,81 @@ test('non-Granite models (LFM2.5-24B-A2B, Qwen3-14B-Custom) remain visible on bl
     allGeom.points.map((p) => p.candidate.id),
     ['wave-lfm25-01_best', 'wave-qwen3-01_best'],
   );
+});
+
+test('Cockpit Model Settings route and provider summary helpers support Codex + Gemini pool', () => {
+  assert.equal(cockpitHref('settings'), '#factory/cockpit?loop=settings');
+  assert.deepEqual(readFactoryEntry('#factory/cockpit?loop=settings'), {
+    view: 'cockpit',
+    loop: 'settings',
+  });
+  assert.equal(providerDisplayTitle('codex'), 'OpenAI / Codex');
+  assert.equal(providerDisplayTitle('gemini'), 'Google / Gemini');
+
+  const snap = {
+    schema: 'factory.model-pool/1',
+    providers: {
+      codex: {
+        provider: 'codex',
+        display_name: 'Codex CLI',
+        enabled: true,
+        installed: true,
+        cli_version: '0.178.0',
+        state: 'ready',
+        auth_mode: 'oauth',
+        logged_in: true,
+        account_hint: 'ChatGPT Subscription',
+        key_hint: null,
+        login_attempt_id: null,
+        auth_url: null,
+        error: null,
+        quota_status: 'ok',
+        models: ['gpt-6.2-sol'],
+      },
+      gemini: {
+        provider: 'gemini',
+        display_name: 'Gemini CLI',
+        enabled: true,
+        installed: true,
+        cli_version: '0.14.0',
+        state: 'ready',
+        auth_mode: 'oauth',
+        logged_in: true,
+        account_hint: 'al***@example.com',
+        key_hint: null,
+        login_attempt_id: null,
+        auth_url: null,
+        error: null,
+        quota_status: 'ok',
+        models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+      },
+    },
+    models: [],
+    routing: {
+      default_provider: 'gemini',
+      default_model: 'gemini-2.5-pro',
+      failover_enabled: true,
+      role_models: {},
+      gemini_models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+      codex_models: ['gpt-6.2-sol'],
+    },
+    summary: {
+      ready_count: 2,
+      total_count: 2,
+      active_default_provider: 'gemini',
+      active_default_model: 'gemini-2.5-pro',
+      failover_enabled: true,
+    },
+  };
+
+  const sum = activePoolSummary(snap);
+  assert.equal(sum.activeProvider, 'gemini');
+  assert.equal(sum.activeModel, 'gemini-2.5-pro');
+  assert.equal(sum.activeReady, true);
+  assert.equal(sum.pillText, 'Gemini');
+  assert.equal(defaultModelForProvider(snap, 'gemini'), 'gemini-2.5-pro');
+  assert.equal(providerBadgeSpec(snap.providers.gemini).label, 'Connected');
+  assert.equal(providerBadgeSpec({ ...snap.providers.gemini, quota_status: 'depleted' }).label, 'Quota Depleted');
+  assert.match(providerErrorHint('CLI_NOT_INSTALLED', 'gemini') ?? '', /gemini-cli/);
+  assert.match(providerErrorHint('QUOTA_DEPLETED', 'codex') ?? '', /Google \/ Gemini/);
 });
