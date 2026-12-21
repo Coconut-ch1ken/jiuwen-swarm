@@ -339,7 +339,9 @@ export function deriveSimpleProgressState(
       stage: 'failed',
       activeStepIndex: lastStage === 'lab' ? 2 : lastStage === 'planner' || lastStage === 'factory' ? 1 : 0,
       headline: status === 'stopped_gracefully' ? 'Optimization stopped' : 'Optimization paused with an issue',
-      detail: rawErr,
+      detail: campaign.actual_deliveries != null && campaign.requested_deliveries != null
+        ? `${campaign.actual_deliveries} of ${campaign.requested_deliveries} candidates delivered. ${rawErr}`
+        : rawErr,
       isRunning: false,
       errorMessage: rawErr,
       remediationHint: hint,
@@ -347,6 +349,18 @@ export function deriveSimpleProgressState(
   }
 
   // Active / running campaign
+  if (lastStage === 'lab_queued') {
+    return {
+      stage: 'testing',
+      activeStepIndex: 2,
+      headline: 'Waiting for GPUs',
+      detail: `Round ${campaign.current_iteration} of ${campaign.iterations_k} · The Lab will retry automatically.`,
+      isRunning: true,
+      errorMessage: null,
+      remediationHint: null,
+    };
+  }
+
   if (
     (bp && (bp.tier1_completed > 0 || bp.tier2_completed > 0)) ||
     phase.includes('lab') ||

@@ -44,6 +44,23 @@ if mode == 'foreign':
     write(output, {'status': 'failed', 'error': private, 'iteration': True})
     sys.exit(1)
 
+if mode in ('failed', 'partial', 'false_success', 'wrong_batch'):
+    batch = wave + '-batch3' if mode != 'wrong_batch' else private
+    write(output, dict(status='completed' if mode == 'false_success' else mode, wave_id=wave,
+                       stage='factory', error_id='model_api_unreachable', requested_deliveries=16,
+                       actual_deliveries=8, unsettled_batches=[batch],
+                       batch_failures=[dict(batch_id=batch, phase='scheduler', reason='unsettled', debug=private),
+                                       dict(batch_id=wave + '-batch4', phase='scheduler', reason='skipped')]))
+    sys.exit(1 if mode == 'failed' else 0)
+
+if mode == 'busy':
+    identity = {key: spec[key] for key in ('wave_id', 'iteration', 'campaign_id', 'attempt_id')}
+    write('wave-stage.json', dict(identity, stage='lab_queued'))
+    while not (root / 'release').exists():
+        time.sleep(0.02)
+    write(output, dict(identity, status='failed', stage='lab', error='Bluezone GPU is already reserved'))
+    sys.exit(1)
+
 if mode == 'second_batch':
     (root / 'factory-1').mkdir()
     identity = {key: spec[key] for key in ('wave_id', 'iteration', 'campaign_id', 'attempt_id')}
@@ -81,14 +98,24 @@ if mode == 'held_success':
         time.sleep(0.02)
     mode = 'success'
 
-if mode == 'success':
+if mode in ('success', 'wrong_count', 'legacy_pause', 'recovered'):
     winner = {'id': wave + '-1', 'decode_tok_s': 300}
     pair = [dict(gpu=g, parity=True, decode_tok_s=300) for g in ('a', 'b')]
     row = dict(winner, parity=True, stage1_ok=True, gpu_results={'tier1': pair, 'tier2': pair})
     write(wave + '-leaderboard.json', {'campaign_id': wave, 'results': [row]})
-    write('wave-handoff.json', {'schema': 'factory.wave-handoff/1', 'campaign_id': wave,
-          'target_profile': spec['target_profile'], 'deliveries': [{'combo_id': winner['id']}]})
-    write(output, {'status': 'completed', 'wave_id': wave, 'winner': winner})
+    handoff = {'schema': 'factory.wave-handoff/1', 'campaign_id': wave,
+               'target_profile': spec['target_profile'], 'deliveries': [{'combo_id': winner['id']}]}
+    result = {'status': 'completed', 'wave_id': wave, 'winner': winner}
+    if mode == 'wrong_count':
+        result.update(requested_deliveries=2, actual_deliveries=2)
+    if mode == 'legacy_pause':
+        handoff['batch_failures'] = [dict(batch_id=wave + '-batch2', phase='scheduler', reason='unsettled')]
+    if mode == 'recovered':
+        handoff['deliveries'].append({'combo_id': wave + '-2'})
+        handoff['batch_failures'] = [dict(batch_id=wave + '-batch1', phase='planner', reason='tlc_timeout')]
+        result.update(requested_deliveries=2, actual_deliveries=2, batch_failures=handoff['batch_failures'])
+    write('wave-handoff.json', handoff)
+    write(output, result)
 else:
     try:
         if mode == 'clone':
@@ -160,6 +187,89 @@ def test_early_failure_is_scoped_and_safe_after_restart(launch, tmp_path, mode):
     public = json.dumps([campaign, views, snapshot])
     for private in ('--mirror', 'private.example.invalid', 'secret-argument', 'fixture_worker.py'):
         assert private not in public
+
+
+@pytest.mark.parametrize('mode', ['failed', 'partial', 'false_success', 'wrong_batch'])
+def test_incomplete_wave_fails_the_campaign_and_retains_scoped_counts(launch, tmp_path, mode):
+    controller, campaign_id = launch(mode, iterations=2, deliveries_per_run=16)
+    result = controller.wait_for_campaign(campaign_id)
+    wave = wave_id(campaign_id, 1)
+    assert not (tmp_path / wave_id(campaign_id, 2)).exists()
+    persisted = json.loads((tmp_path / '.campaigns' / f'{campaign_id}.json').read_text())
+    restored, = cockpit(tmp_path).continuous_runs_status()['campaigns']
+    for snapshot in (result, persisted, restored):
+        assert snapshot['status'] == 'failed' and snapshot['error'] and snapshot['completed_iterations'] == 0
+        assert snapshot['iterations'][0]['status'] == 'failed' and snapshot['best_tok_s'] is None
+        assert 'secret-argument' not in json.dumps(snapshot)
+        attempt, = snapshot['wave_attempts']
+        if mode == 'wrong_batch':
+            assert attempt['error_id'] == 'invalid_result' and 'batch_failures' not in snapshot
+            continue
+        assert attempt['status'] == 'failed' and attempt['stage'] == 'factory'
+        assert attempt['error_id'] == ('model_api_unreachable' if mode == 'failed' else 'incomplete_delivery')
+        assert snapshot['actual_deliveries'] == 8 and snapshot['requested_deliveries'] == 16
+        assert snapshot['unsettled_batches'] == [wave + '-batch3']
+        assert snapshot['batch_failures'] == [
+            dict(batch_id=wave + '-batch3', phase='scheduler', reason='unsettled'),
+            dict(batch_id=wave + '-batch4', phase='scheduler', reason='skipped'),
+        ]
+
+
+def test_recovered_planner_timeout_allows_a_complete_wave(launch):
+    controller, campaign_id = launch('recovered', deliveries_per_run=2)
+    result = controller.wait_for_campaign(campaign_id)
+    assert result['status'] == 'completed' and result['completed_iterations'] == 1
+    assert result['actual_deliveries'] == result['requested_deliveries'] == 2
+    assert result['unsettled_batches'] == [] and result['batch_failures'][0]['reason'] == 'tlc_timeout'
+
+
+@pytest.mark.parametrize('mode', ['wrong_count', 'legacy_pause'])
+def test_success_requires_consistent_delivery_evidence(launch, mode):
+    controller, campaign_id = launch(mode, deliveries_per_run=2)
+    result = controller.wait_for_campaign(campaign_id)
+    assert result['status'] == 'failed' and result['completed_iterations'] == 0
+    assert result['actual_deliveries'] == 1 and result['requested_deliveries'] == 2
+    assert result['unsettled_batches'] == ([result['wave_id'] + '-batch2'] if mode == 'legacy_pause' else [])
+
+
+def test_lab_wait_is_visible_and_gpu_timeout_retains_lab_stage(launch, tmp_path):
+    controller, campaign_id = launch('busy')
+    wave = tmp_path / wave_id(campaign_id, 1)
+    try:
+        deadline = time.monotonic() + 5
+        while not any(row['stage'] == 'lab_queued'
+                      for row in controller.status()['campaigns'][0].get('wave_attempts', [])):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        observed, = cockpit(tmp_path).continuous_runs_status()['campaigns']
+        assert observed['wave_attempts'][0]['stage'] == 'lab_queued'
+    finally:
+        if wave.is_dir():
+            (wave / 'release').touch()
+        result = controller.wait_for_campaign(campaign_id)
+    attempt, = result['wave_attempts']
+    assert attempt['stage'] == 'lab' and attempt['error_id'] == 'gpu_lock_unavailable'
+    assert result['status'] == 'failed' and attempt['terminal']
+
+
+@pytest.mark.parametrize('outcome', [
+    {'status': 'partial'}, {'status': 'paused'}, {'status': 'completed', 'error': 'Failed model call'},
+    {'status': 'completed', 'actual_deliveries': 2, 'requested_deliveries': 4},
+])
+def test_controller_does_not_carry_prior_counts_into_an_incomplete_round(outcome):
+    from jiuwenswarm.factory.cockpit_adapters import ContinuousRunController
+
+    def runner(campaign, iteration, spec):
+        if iteration == 1:
+            return dict(status='completed', actual_deliveries=4, requested_deliveries=4)
+        return outcome
+
+    controller = ContinuousRunController(iteration_runner=runner)
+    start = controller.start_campaign(dict(prompt='Improve decode', iterations_k=3, deliveries_per_run=4))
+    campaign = controller.wait_for_campaign(start['campaign_id'])
+    assert campaign['status'] == 'failed' and campaign['error']
+    assert campaign['completed_iterations'] == 1 and campaign['current_iteration'] == 2
+    assert campaign.get('actual_deliveries') == outcome.get('actual_deliveries')
 
 
 def test_parked_plan_resumes_with_the_same_request_and_attempt(launch, tmp_path):

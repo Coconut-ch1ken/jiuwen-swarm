@@ -1,7 +1,7 @@
 """Bluezone managed sweep and acceptance separation. GPU-independent."""
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from io import BytesIO
 import json
@@ -354,10 +354,63 @@ def lab_run(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lab, '_measure_on_gpu', measure)
 
-    def run(candidates, enabled=True, *, reuse=False):
-        return lab.benchmark(tmp_path, inputs, gpus, candidates, 100, fast_screen=enabled, resident=reuse)
+    def run(candidates, enabled=True, *, reuse=False, devices=None, on_stage=None):
+        return lab.benchmark(tmp_path, inputs, devices or gpus, candidates, 100,
+                             fast_screen=enabled, resident=reuse, on_stage=on_stage)
 
     return run, contenders, calls
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Bluezone GPU leases require POSIX flock')
+@pytest.mark.parametrize('contention', ['temporary', 'timeout', 'missing_file', 'idle'])
+def test_paired_lab_waits_only_for_busy_gpus(tmp_path, monkeypatch, lab_run, contention):
+    from jiuwenswarm.factory.gui_wave_isolation import GpuLeaseBusy, gpu_locks
+
+    run, contenders, calls = lab_run
+    devices = {f'GPU-00000000-0000-0000-0000-{i:012d}': str(i) for i in (0, 1)}
+    first, second = devices
+    monkeypatch.setattr(lab, 'gpu_locks', gpu_locks)
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(tmp_path))
+    for gpu in devices:
+        (tmp_path / f'{gpu}.lock').touch()
+    stages, sleeps = [], []
+
+    def sleep(seconds):
+        assert stages == ['lab_queued'] and not calls
+        assert 0 < seconds <= 2 and sum(sleeps) + seconds <= 60
+        with gpu_locks([first]):  # No partial lease held during backoff.
+            sleeps.append(seconds)
+        if contention == 'temporary' and sum(sleeps) >= 6:
+            holder.close()
+
+    def benchmark():
+        return run(contenders[:1], enabled=False, devices=devices, on_stage=stages.append)
+
+    monkeypatch.setattr(lab, 'time', SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleep))
+    with gpu_locks(devices):  # Setup succeeded before the builds.
+        pass
+    if contention == 'idle':
+        assert benchmark()[0]['parity']
+        assert not stages and not sleeps
+        return
+    if contention == 'missing_file':
+        (tmp_path / f'{second}.lock').unlink()
+        with pytest.raises(RuntimeError, match='provisioned lock'):
+            benchmark()
+        assert not stages and not sleeps and not calls
+        return
+    with ExitStack() as holder:
+        holder.enter_context(gpu_locks([second]))
+        if contention == 'temporary':
+            assert benchmark()[0]['parity'] and 6 <= sum(sleeps) < 8
+        else:
+            with pytest.raises(GpuLeaseBusy) as exc:
+                benchmark()
+            assert exc.value.gpu == second and not calls
+            assert sum(sleeps) == 60
+    assert stages == ['lab_queued', 'lab']
+    with gpu_locks(devices):
+        pass
 
 
 def test_32_combos_separate_screens_from_formal_results(tmp_path, lab_run):

@@ -496,7 +496,7 @@ export interface ContinuousRunIteration {
 const attemptStatuses = [
   'running', 'awaiting_lifecycle', 'completed', 'failed', 'abandoned', 'superseded', 'incomplete',
 ] as const;
-const attemptStages = ['setup', 'source', 'intent', 'planner', 'factory', 'lab', 'worker'] as const;
+const attemptStages = ['setup', 'source', 'intent', 'planner', 'factory', 'lab_queued', 'lab', 'worker'] as const;
 
 const stageStatuses = ['running', 'succeeded', 'failed', 'rejected', 'awaiting_cc'] as const;
 
@@ -564,6 +564,10 @@ export interface ContinuousRunCampaign {
   completed_iterations: number;
   report_sha256?: string | null;
   error?: string | null;
+  requested_deliveries?: number;
+  actual_deliveries?: number;
+  unsettled_batches?: string[];
+  batch_failures?: { batch_id: string; phase: 'planner' | 'scheduler'; reason: string }[];
   batch_progress?: ContinuousRunBatchProgress | null;
   bridge_diagnostic?: ModelBridgeDiagnostic | null;
   stop_after_current: boolean;
