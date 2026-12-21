@@ -90,9 +90,11 @@ services:
       FACTORY_REVIEW_MODEL: ${FACTORY_REVIEW_MODEL:-}
       FACTORY_AGENT_API_KEY_FILE: ${FACTORY_AGENT_API_KEY_FILE:-}
       FACTORY_REVIEW_API_KEY_FILE: ${FACTORY_REVIEW_API_KEY_FILE:-}
+      FACTORY_MODEL_POOL_ROOT: ${FACTORY_MODEL_POOL_ROOT:-/home/studio/.jiuwenswarm/model-pool}
     volumes:
       - studio-data:/home/studio/.jiuwenswarm
       - studio-codex:/home/studio/.jiuwenswarm/subscription/codex-home
+      - studio-model-pool:/home/studio/.jiuwenswarm/model-pool
       - ${STUDIO_WORKSPACE_DIR:-./workspace}:/workspace
     labels:
       org.jiuwenswarm.factory: "1"
@@ -104,6 +106,7 @@ volumes:
   lab-state:
   studio-data:
   studio-codex:
+  studio-model-pool:
 
 secrets:
   factory_lab_token:

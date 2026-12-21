@@ -322,6 +322,8 @@ def _native_report(directory, handoff, board, *, package=None):
     if measured:
         _check_paired_controls(board['results'], deliveries)
         files.append(lab / 'inputs.json')
+        if managed and (lab / 'sweep.json').is_file():
+            files.append(lab / 'sweep.json')
         if handoff.get('fast_screen'):
             files.append(lab / 'screening.json')
     for path in files:

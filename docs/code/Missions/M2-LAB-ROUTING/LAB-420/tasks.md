@@ -243,3 +243,23 @@ tests and the Vite build. Chromium replay passed four tests and skipped
 the opt-in live gate. These checks used temporary locks and simulated GPU
 measurements. The Python diff from `git diff --binary --abbrev=9 52995938c -- '*.py' | sha256sum`
 has SHA-256 `e02b635c08e6ca62f2432b575324201fc7e8fe32b2778b9e950d967e7565b85e`.
+
+## M2 conflict resolution after #458
+
+On 2026-12-21, the #435 branch integrated M2 `038fbd8b9`. The delivery test
+pins the CUDA document for each Intent and lets the Manager verify its own
+contract. The dispatch check verified that the original report digest survived
+Cockpit certification and that changing the parent timing file hid the sweep.
+
+Python 3.12 passed 301 offline tests with temporary UUID locks, fixture builds
+and simulated measurements. No live GPU work was launched. The Python diff
+from `git diff --binary --abbrev=9 038fbd8b9 -- '*.py' | sha256sum` has SHA-256
+`e840cb918e8a6046b31d85130ca9a1c4085fe9d1b14794a1ab2a27ffb8290e8b`.
+
+```bash
+python -m pytest -o addopts='' -q \
+  tests/factory/test_gui_wave_delivery_status.py tests/factory/test_bluezone_wave_dispatch.py \
+  tests/factory/test_bluezone_fast_screen.py tests/factory/test_bluezone_wave_notifications.py \
+  tests/factory/test_bluezone_wave_verification.py tests/factory/test_gui_wave_attempts.py \
+  tests/factory/test_lab_dispatcher.py tests/factory/test_gui_wave_cdr_wiring.py
+```

@@ -111,7 +111,7 @@ def infer_provider_for_model(model: str, *, default_provider: str = 'codex') -> 
     low = (model or '').strip().lower()
     if not low or low in {'pool/auto', 'auto'}:
         return default_provider if default_provider in SUPPORTED_PROVIDERS else 'codex'
-    if low.startswith('gemini/') or low.startswith('gemini-') or low.startswith('models/gemini'):
+    if low.startswith(('gemini/', 'gemini-', 'models/gemini', 'auto-gemini')):
         return 'gemini'
     if low.startswith('codex/'):
         return 'codex'
@@ -263,9 +263,28 @@ class ModelPoolService:
                     raise ValueError(f'{key} must contain at least one valid model identifier.')
                 current[key] = list(dict.fromkeys(cleaned))
 
+        existing_saved: dict[str, Any] = {}
+        if self.routing_path.is_file():
+            try:
+                raw_saved = json.loads(self.routing_path.read_text(encoding='utf-8'))
+                if isinstance(raw_saved, dict):
+                    existing_saved = raw_saved
+            except (OSError, ValueError):
+                existing_saved = {}
+
+        to_persist: dict[str, Any] = {
+            'default_provider': current['default_provider'],
+            'default_model': current['default_model'],
+            'failover_enabled': current['failover_enabled'],
+            'role_models': current['role_models'],
+        }
+        for key in ('gemini_models', 'codex_models'):
+            if key in payload or key in existing_saved:
+                to_persist[key] = current[key]
+
         self.root.mkdir(parents=True, exist_ok=True)
         tmp = self.routing_path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(current, indent=2), encoding='utf-8')
+        tmp.write_text(json.dumps(to_persist, indent=2), encoding='utf-8')
         try:
             os.chmod(tmp, 0o600)
         except OSError:

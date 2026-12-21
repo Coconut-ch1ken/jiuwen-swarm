@@ -6,7 +6,7 @@ import pytest
 import yaml
 
 from jiuwenswarm.factory import (
-    agent_runtime, ai_planner, gui_wave_executor as executor, intent_compiler,
+    agent_runtime, ai_planner, contract as factory_contract, gui_wave_executor as executor, intent_compiler,
     lab_build, scheduler_handoff,
 )
 from jiuwenswarm.factory.controller import Controller
@@ -39,9 +39,15 @@ def managed_wave(monkeypatch, wave_java, paired_wave):
     monkeypatch.setattr(executor, 'check_isolation', lambda: None)
     contract = Path(__file__).with_name('fixtures') / 'bluezone-stock-contract.yaml'
     planned = []
+    contracts = {}
 
-    async def compile_intent(grounding, folder, *, delivery_count, **kwargs):
+    async def compile_intent(grounding, folder, *, delivery_count, docs, **kwargs):
         folder.mkdir()
+        # Retain the input pins that the real Scheduler would admit for this Intent.
+        contracts[folder.name] = {'inputs': {
+            doc['id']: dict(sha256=lab_build.sha256_file(Path(doc['path'])), size=Path(doc['path']).stat().st_size)
+            for doc in docs
+        }}
         document = yaml.safe_load(contract.read_text())
         document['contract']['id'] = grounding['task_id']
         document['subject']['engine']['revision'] = revision
@@ -55,15 +61,24 @@ def managed_wave(monkeypatch, wave_java, paired_wave):
         executor.write_json(folder / 'selection.json', {})
         return {'state': 'succeeded'}
 
-    def admit(graph, home, *, task_id, **kwargs):
+    def admit(graph, home, *, task_id, source_intent_id, **kwargs):
         with Store(home) as store:
-            store.create_task(dict(task_id=task_id, objective='Improve decode',
+            store.create_task(dict(task_id=task_id, contract_id=source_intent_id, objective='Improve decode',
                                    source=dict(pre_integration_commit=revision)))
         return dict(task_id=task_id, run_id=graph.parent.name)
+
+    load_for_task = factory_contract.load_for_task
+
+    def load_contract(task, requested_id):
+        # Only Intent inputs are fixtures. The Lab Manager verifies its own sealed contract.
+        if requested_id in contracts:
+            return contracts[requested_id]
+        return load_for_task(task, requested_id)
 
     monkeypatch.setattr(intent_compiler, 'compile_intent', compile_intent)
     monkeypatch.setattr(ai_planner, 'synthesize', synthesize)
     monkeypatch.setattr(scheduler_handoff, 'ingest_graph_for_scheduler', admit)
+    monkeypatch.setattr(factory_contract, 'load_for_task', load_contract)
     monkeypatch.setattr(executor, '_retain_winner_source', lambda *args: '2' * 40)
 
     def run(batch=None, *, outcome='delivered', count=4, active=False):

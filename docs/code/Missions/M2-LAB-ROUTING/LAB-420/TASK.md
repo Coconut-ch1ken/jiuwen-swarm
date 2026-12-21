@@ -19,3 +19,10 @@ executable, stock and model hashes, effective runtime and gate policy. The
 dispatcher database is shared across profiles.
 Only the wave owner resolves local files and only the Spark Manager selects
 physical Spark devices.
+
+For managed runs with [paired sweep timing](../../M2-LAB-SCREENING/SCREENING-431/TASK.md),
+the Agent includes the digest of `lab/sweep.json` in the native report.
+After winner certification, the parent records full wave time and profiler
+references in `managed-sweep.json` bound to that report. Cockpit checks both
+digests in `wave-result.json` before displaying the timing. This preserves
+the original Manager receipt through profiling and readback.

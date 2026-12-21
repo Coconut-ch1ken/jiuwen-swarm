@@ -38,6 +38,8 @@ _REMEDIES = {
     'lab_pair_incomplete': 'No paired candidate measurements were returned. Check both device receipts and GPU availability.',
     'iteration_exhausted': 'Scheduler stopped with iteration_exhausted. Check the paused node and its budget.',
     'incomplete_delivery': 'Factory did not finish all requested deliveries. Check the failed batches before retrying.',
+    'scheduler_replan': 'Scheduler paused for replanning. Review the revised plan and source scope before retrying.',
+    'model_bridge_unavailable': 'The model request failed. Check model availability before retrying.',
     'report_mismatch': 'Lab report does not match the submitted campaign',
     'worker_exited': 'The worker stopped without a wave result. Check the last recorded stage.',
     'worker_timeout': 'The worker exceeded its execution budget. Check the last recorded stage.',
@@ -56,6 +58,14 @@ def diagnostic(code, stage, exit_code=None):
     return row
 
 
+def model_bridge_failed(error, *, stage) -> bool:
+    text = error.lower() if isinstance(error, str) else ''
+    # Intent and Planner record bridge outages as transport failures. The Scheduler
+    # uses that same classification for an unreachable model endpoint.
+    return ('model bridge retries exhausted' in text or 'model bridge unavailable after' in text
+            or (stage in ('intent', 'planner') and 'model_transport_failed' in text))
+
+
 def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
     """Classify legacy worker errors without copying exception text, argv or paths."""
     text = str(error).lower()
@@ -63,6 +73,10 @@ def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
         return diagnostic('report_mismatch', 'lab')
     if text.startswith('scheduler did not settle ') and 'iteration_exhausted' in text:
         return diagnostic('iteration_exhausted', 'factory')
+    if text.startswith('scheduler did not settle ') and re.search(r': replan (?:request )?[0-9a-f]{32}:', text):
+        return diagnostic('scheduler_replan', 'factory')
+    if model_bridge_failed(text, stage=stage):
+        return diagnostic('model_bridge_unavailable', 'factory' if text.startswith('scheduler did not settle ') else stage)
     if 'clone' in text and ('git' in text or 'source' in text):
         code = re.search(r'(?:exit(?:ed)?(?: (?:code|status))?|returned non-zero exit status|returncode)\s*[=:]?\s*(\d{1,3})\b', text)
         return diagnostic('source_clone_failed', 'source', int(code[1]) if code else exit_code)

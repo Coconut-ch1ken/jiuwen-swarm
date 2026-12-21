@@ -1027,6 +1027,15 @@ def test_cockpit_checks_report_against_attempt_and_leaderboard(wave, monkeypatch
     certified = run()
     assert certified['best_candidate_id'] == args[3][0]['id']
     assert certified['report_sha256'] == sha256_file(root / 'lab-report.json') == receipt['report_sha256']
+    from jiuwenswarm.factory.cockpit_adapters import _verified_sweep
+
+    saved = gui_wave_executor.read_object(root / 'wave-result.json')
+    timing = _verified_sweep(root, handoff, board, saved)
+    assert timing['report_sha256'] == receipt['report_sha256']
+    assert timing['requested'] == timing['measured'] == timing['certified'] == 1
+    assert timing['wave_elapsed_s'] >= timing['elapsed_s'] > 0
+    (root / 'managed-sweep.json').write_bytes(b'{}')
+    assert _verified_sweep(root, handoff, board, saved) is None
     wrong_arm = dict(result, winner=dict(winner, runtime={'launch': {'--batch-size': '8'}}))
     with pytest.raises(ValueError, match='certified Lab launch'):
         gui_wave_executor._dispatch_winner(handoff, board, wrong_arm)
