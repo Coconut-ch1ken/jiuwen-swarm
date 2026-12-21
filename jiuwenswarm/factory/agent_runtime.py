@@ -518,7 +518,8 @@ async def _run(request, mcp_path, role, events, settings):
                                  'relative prefix. Use exact relative filenames from result.files for read and '
                                  'cc_source_find. Never prepend root, task ID or repository name. Verify one file '
                                  'before batching searches. Do not pass a directory as a filename.')
-                instructions += (' For Workbench source evidence, call cc_source_recheck_ranges with the exact byte '
+                instructions += (' For Workbench source evidence, select only cited spans (8192 bytes each, 65536 total). '
+                                 'Call cc_source_recheck_ranges with the exact byte '
                                  'ranges. Publish an observation through factory.evidence.publish with this node in '
                                  'values.node_id and the returned workbench object verbatim in values.workbench. '
                                  'Submit that observation ID in candidates[output].refs.evidence_ids for the '

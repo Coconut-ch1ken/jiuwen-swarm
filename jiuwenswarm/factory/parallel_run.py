@@ -128,6 +128,19 @@ def resumable_retained_work(controller, task, state):
     return False
 
 
+def evidence_check_templates(item):
+    """Derive selectors and candidate keys from the same binding the host will check."""
+    evidence = {out['name'] for out in item.get('outputs', ()) if out.get('kind') == 'evidence'}
+    templates = []
+    for check in item.get('capsule_checks', ()):
+        names = check['outputs']
+        if names and evidence.issuperset(names):
+            templates.append(dict(node_id=item['node_id'], output='cc:' + check['cc'],
+                                  candidates={name: {'refs': {'evidence_ids': ['<observation ID>']}} for name in names},
+                                  step_claim='<claim supported by the cited observations>'))
+    return templates
+
+
 def node_message(c, task, state, item, checkout, first, notes=()):
     """The worker brief of one node turn: this node only."""
     from pathlib import Path
@@ -150,6 +163,11 @@ def node_message(c, task, state, item, checkout, first, notes=()):
     message['closure'] = ('Submit candidates for each bound capsule check and act on any repair findings. Then '
                           'submit every output candidate together to the one node verifier. Cite its passing '
                           'verdict and all current passing sign-offs in the decision that closes this node.')
+    if not item.get('node_verification') and (templates := evidence_check_templates(item)):
+        message['evidence_signoff_examples'] = templates
+        message['closure'] += (' For evidence checks use these factory.node_check.start inputs. Replace placeholders '
+                               'with real evidence and claims. Omit top-level refs, verifier_inputs, checkout and '
+                               'diff_path. A successful tool invocation alone does not establish a passing check.')
     if review := item.get('node_verification'):
         message['closure'] = {
             'ready': ('The retained candidate has current passing capsule sign-offs. For that candidate, use '

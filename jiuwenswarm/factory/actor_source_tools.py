@@ -125,6 +125,7 @@ def register(server, catalog):
         def cc_source_recheck_ranges(expected_head: str, ranges: list[dict]) -> dict:
             """Register fresh native reads under this dispatch for exact already-identified file ranges.
             Supply path, offset, end_offset and full-file sha256 for up to 32 ranges under a clean HEAD.
+            Select only cited spans. Use at most 8192 bytes per range and 65536 bytes total per request.
             Publish the returned workbench object verbatim in the observation's values.workbench, with
             values.node_id set to this node. Submit its observation ID in candidates[output].refs.evidence_ids."""
             if context := getattr(catalog, 'source_claim_context', None):

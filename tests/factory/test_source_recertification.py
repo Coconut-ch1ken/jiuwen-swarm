@@ -44,3 +44,16 @@ def test_bound_recheck_returns_only_new_exact_native_receipts():
     with pytest.raises(ValueError, match='clean checkout'):
         recheck('c' * 40, [row])
     assert [name for name, _ in calls] == ['inspect', 'read', 'inspect', 'inspect']
+
+
+def test_signoff_examples_use_the_bound_selectors_and_evidence_names():
+    from jiuwenswarm.factory.parallel_run import evidence_check_templates
+
+    item = dict(node_id='inspect', outputs=[dict(name='map', kind='evidence'), dict(name='patch', kind='diff')],
+                capsule_checks=[dict(cc='one', outputs=['map']), dict(cc='two', outputs=['map']),
+                                dict(cc='other', outputs=['patch'])])
+    examples = evidence_check_templates(item)
+    assert [x['output'] for x in examples] == ['cc:one', 'cc:two']
+    for example in examples:
+        assert set(example) == {'node_id', 'output', 'candidates', 'step_claim'}
+        assert example['candidates'] == {'map': {'refs': {'evidence_ids': ['<observation ID>']}}}
