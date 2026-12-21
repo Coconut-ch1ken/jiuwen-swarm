@@ -14,6 +14,7 @@ Probing starts the CLI and reads its model list; it issues no model request.
 
 import asyncio
 import logging
+import os
 import threading
 from typing import Any
 
@@ -78,6 +79,24 @@ async def _probe_models(cli_agent: str, cli_path: str | None) -> dict[str, list[
         from openjiuwen.harness_providers.claudecode import ClaudeCodeHarness, ClaudeCodeHarnessConfig
 
         harness = ClaudeCodeHarness(ClaudeCodeHarnessConfig(cli_path=cli_path or None))
+    elif cli_agent == "gemini":
+        from jiuwenswarm.server.runtime.gemini_subscription import (
+            DEFAULT_GEMINI_MODELS,
+            find_gemini_binary,
+        )
+
+        binary = find_gemini_binary(cli_path or None)
+        if not binary:
+            raise FileNotFoundError(
+                f"gemini CLI binary not found (path={cli_path or 'PATH'})"
+            )
+        raw_override = (os.environ.get("FACTORY_GEMINI_MODELS") or "").strip()
+        models = (
+            [item.strip() for item in raw_override.split(",") if item.strip()]
+            if raw_override
+            else list(DEFAULT_GEMINI_MODELS)
+        )
+        return {model_id: [] for model_id in models}
     else:
         from openjiuwen.harness_providers.codex import CodexHarness, CodexHarnessConfig
 

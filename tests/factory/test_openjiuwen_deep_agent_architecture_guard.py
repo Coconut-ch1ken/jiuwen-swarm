@@ -1,7 +1,9 @@
 """CI Architecture Guard enforcing the non-negotiable Software Factory agent rules:
 1. All Factory agents MUST use `openjiuwen.harness.deep_agent.DeepAgent` via `deep_agent_runtime` — NEVER bare `ReActAgent`.
-2. Codex MUST NEVER be used as an agent runtime (`JIUWENSWARM_CODEX_AGENT`, `configure_legacy_codex_agent`, `codex exec`);
-   Codex is strictly an OpenAI-compatible completions API stand-in (`FACTORY_*_OPENAI_BASE_URL`).
+2. Codex CLI and Gemini CLI MUST NEVER be used as direct agent runtimes (`JIUWENSWARM_CODEX_AGENT`,
+   `configure_legacy_codex_agent`, `codex exec`, `JIUWENSWARM_GEMINI_AGENT`, `gemini --yolo`, `gemini -p`,
+   `GeminiCliTransport` in `jiuwenswarm/factory/*.py`); both are strictly OpenAI-compatible completions API
+   stand-ins served via the governed multi-provider model pool (`FACTORY_*_OPENAI_BASE_URL`).
 3. Every CC (`jiuwenswarm/factory/ccs/*/roles.json`) MUST declare `agent_contract.runtime == "openjiuwen.deep_agent"`
    with bounded inline outputs (`max_output_bytes <= 8192`).
 """
@@ -45,12 +47,35 @@ def test_no_codex_as_agent_runtime_in_factory():
     assert offenders == [], f'Codex-as-an-agent is forbidden (completions stand-in only): {offenders}'
 
 
+def test_no_gemini_cli_as_agent_runtime_in_factory():
+    forbidden = (
+        'JIUWENSWARM_GEMINI_AGENT',
+        'gemini --yolo',
+        'gemini -p ',
+        'gemini --approval-mode',
+        '@google/gemini-cli',
+        'GeminiCliTransport',
+    )
+    offenders = []
+    for py in sorted(FACTORY_DIR.glob('*.py')):
+        txt = py.read_text(encoding='utf-8')
+        for i, line in enumerate(txt.splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith('#'):
+                continue
+            for tok in forbidden:
+                if tok in stripped:
+                    offenders.append(f'{py.name}:{i}: {tok} -> {stripped}')
+    assert offenders == [], f'Gemini-CLI-as-an-agent is forbidden (completions stand-in only): {offenders}'
+
+
 def test_architecture_rules_codified_in_agents_md():
     root_agents = (REPO / 'AGENTS.md').read_text(encoding='utf-8')
     factory_agents = (FACTORY_DIR / 'AGENT.md').read_text(encoding='utf-8')
     for doc_name, txt in [('AGENTS.md', root_agents), ('jiuwenswarm/factory/AGENT.md', factory_agents)]:
         assert 'DeepAgent' in txt, f'{doc_name} must codify the openjiuwen DeepAgent rule'
         assert 'Codex' in txt and 'stand-in' in txt.lower(), f'{doc_name} must codify Codex as completions stand-in only'
+        assert 'Gemini' in txt and 'stand-in' in txt.lower(), f'{doc_name} must codify Gemini CLI as completions stand-in only'
 
 
 def test_all_factory_ccs_declare_openjiuwen_deep_agent_contract():

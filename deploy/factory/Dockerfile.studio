@@ -66,9 +66,11 @@ ARG TLA2TOOLS_SHA256
 ADD --chmod=0644 --checksum=sha256:${TLA2TOOLS_SHA256} \
     https://github.com/tlaplus/tlaplus/releases/download/v${TLA2TOOLS_VERSION}/tla2tools.jar /opt/tla/tla2tools.jar
 ENV FACTORY_TLA2TOOLS=/opt/tla/tla2tools.jar
-# The standalone Codex CLI (CODEX_VERSION) remains available for app and maintenance workflows. Node.js runs it.
-# Here, before the dependency venv, so a lock change does not reinstall it.
+# The standalone Codex CLI (CODEX_VERSION) and Gemini CLI (GEMINI_CLI_VERSION) remain available for the
+# governed multi-provider completions bridge (`--enable-pool`) and maintenance workflows. Node.js runs them.
+# Here, before the dependency venv, so a lock change does not reinstall them.
 ARG CODEX_VERSION=0.172.0
+ARG GEMINI_CLI_VERSION=0.74.1
 ARG NPM_REGISTRY=""
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
@@ -76,7 +78,8 @@ RUN --mount=type=cache,target=/root/.npm,sharing=locked \
     ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
  && if [ -n "$NPM_REGISTRY" ]; then export npm_config_registry="$NPM_REGISTRY"; fi \
- && npm install -g --no-fund --no-audit "@openai/codex@${CODEX_VERSION}" && codex --version
+ && npm install -g --no-fund --no-audit "@openai/codex@${CODEX_VERSION}" "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
+ && codex --version && gemini --version
 
 # ---- dependencies: everything in uv.lock except the project itself; changes only when the lock or extras change.
 FROM runtime AS deps
@@ -136,7 +139,7 @@ LABEL org.opencontainers.image.title="jiuwenswarm-studio" \
 RUN --mount=type=bind,from=wheel,source=/wheels,target=/wheels \
     --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
     uv pip install --python /opt/venv/bin/python --no-deps --no-cache --offline --compile-bytecode /wheels/*.whl \
- && mkdir -p /home/studio/.jiuwenswarm/subscription/codex-home /workspace \
+ && mkdir -p /home/studio/.jiuwenswarm/subscription/codex-home /home/studio/.jiuwenswarm/model-pool /workspace \
  && chown -R studio:studio /home/studio/.jiuwenswarm /workspace
 COPY --chmod=0755 deploy/factory/studio-entrypoint.sh /usr/local/bin/studio-entrypoint
 # 5175 is the only port published; gateway, agent server and web socket stay inside the container.
