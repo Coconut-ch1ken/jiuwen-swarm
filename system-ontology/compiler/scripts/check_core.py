@@ -1130,7 +1130,9 @@ def main():
     host_path = host_path_pattern(checks['forbidden_in_a_contract'])
     repo = re.escape(c['subject']['engine']['repository'])
     repo_ref = re.compile(r'(?<![\w/.-])' + repo + r'(?![\w/#?-]|\.\w)')
-    eng_ref = re.compile(r'(?<![\w./-])' + re.escape(engine_name) + r'(?![\w-])')
+    engine_base = engine_name[:-4] if engine_name.lower().endswith('.git') else engine_name
+    eng_tokens = sorted({t for t in (engine_name, engine_base) if t}, key=len, reverse=True)
+    eng_ref = re.compile(r'(?<![\w./-])(?:' + '|'.join(re.escape(t) for t in eng_tokens) + r')(?![\w-])')
     scp_fields = frozenset({'/subject/engine/repository', '/workspace_resources/code_dir/origin_url'})
     for path, text in strings(c, include_keys=True):
         is_scp = path in scp_fields and is_scp_repository(text)

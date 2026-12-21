@@ -224,7 +224,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     auto_defects = ground.detect_target_defects(ws, target)
     misfits = ground.compute_misfits(ws, target)
 
-    engine_name = req['source']['repository'].rstrip('/').split('/')[-1]
+    engine_name = ground._strip_git_suffix(req['source']['repository'].rstrip('/').split('/')[-1])
     revision = req['source']['revision']
     inv, mapping = ground.load_engine_inventory(onto, engine_name, revision)
     inv_rev = str(inv['revision']).split()[0] if inv and inv.get('revision') else None
