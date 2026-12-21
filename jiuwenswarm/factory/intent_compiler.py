@@ -167,7 +167,7 @@ obligations:
   run starts from stock, use the stock arm as the candidate source base.
 - Every item in `obligations` MUST include `judged_by` (and `observe` when required by its form).
 - Never repeat an `inspect_types` tool call for types already shown in the prompt; output the complete `intent.decision/1` YAML document directly.
-- NEVER mention source filenames, repo names, or CLI flags (e.g. never write "llama.cpp", ".cu", or "--flag") in authored fields such as `deliverable.named`, `arms.settings`, `recorded_settings`, or `observed.definition`; say "the inference engine" or capability terms instead.
+- NEVER write source/script/model filenames or extensions (e.g. `*.cpp`, `*.cu`, `*.py`, `*.sh`, `*.gguf`, `*.safetensors`, `*.rs`), repo names, URLs, or CLI flags (`-m`, `--flag`) in ANY authored field (`obligations.*.statement`, `verdict.rule`, `deliverable.named`, `arms.settings`, `recorded_settings`, `observed.definition`, `scope.parts.why`, `open.needs.says`), even if they appear in the request or grounding repository URL; use conceptual/capability terms such as "the pinned inference engine", "the baseline build", or "the target model" instead.
 - When `verify` reports `[SOURCE]` or `[COVER]` findings, copy the exact verbatim strings from the `intent_compile.py type` definitions and ensure every target requirement (including `opt_in_default_off`) is either observed or listed in `not_observed`.
 - Reply with the decision in a YAML fence, or one JSON/YAML tool request per turn:
   {"inspect_types": ["id1", "id2"]} for verbatim node type definitions.
@@ -1075,10 +1075,19 @@ def build_prompt(
     if tool_context:
         parts.extend(tool_context)
     if feedback:
+        errors_text = str(feedback.get('errors') or '').strip()[:12000]
+        forbidden_hint = (
+            '\n\nRepair hint for [FORBIDDEN]: remove EVERY occurrence of any flagged filename, file extension, '
+            'URL, or CLI flag across ALL authored fields (including `verdict.rule`, `statement`, '
+            '`observed.definition`, `arms.settings`, `scope.parts.why`, and `open.needs.says`) and replace '
+            'it with a conceptual phrase such as "the pinned inference engine" or "the target model".'
+            if '[FORBIDDEN]' in errors_text else ''
+        )
         parts.append(
-            '## Previous `decision.yaml` (retry attempt {round_no}) failed independent 16-check verification — DO NOT repeat the same YAML; directly fix every error listed below\n'
-            'Fix every finding below and reply with the complete corrected `intent.decision/1` YAML.\n\n'
-            'Verifier output:\n```\n' + str(feedback.get('errors') or '').strip()[:12000] + '\n```'
+            '## Previous `decision.yaml` failed independent 16-check verification — DO NOT repeat the same YAML; directly fix every error listed below\n'
+            'Fix every finding below and reply with the complete corrected `intent.decision/1` YAML.'
+            + forbidden_hint
+            + '\n\nVerifier output:\n```\n' + errors_text + '\n```'
             + (
                 '\n\nYour previous decision.yaml:\n```yaml\n' + str(feedback['previous_yaml'])[:16000] + '\n```'
                 if feedback.get('previous_yaml') else ''
