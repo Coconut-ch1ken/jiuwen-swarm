@@ -170,3 +170,59 @@ to GitHub's merge candidate `11a20f983` for #435 and M2 `ea39dde5d`.
 * Bluezone Cockpit responded to the read-only health check. Its Lab Manager
   endpoint refused the connection from the test host. The live dual-GPU wave
   and verification of the deployed Spark submitter remain open.
+
+## Standard receipt provenance review on 2026-12-17
+
+Reproduced the provenance failure against published #435 head `879c55490`.
+The local fix based on `cfa8c1b1e` records the executable, model and stock
+identities, wave, arm, tier, runtime and gate policy for standard measurements.
+The Agent verifies those identities before publishing or retrying a staged
+report. Report collection and `--check-wave` use the sealed package during
+readback. A retained standard receipt lacking the required provenance fails
+verification. The original historical files remain available for inspection.
+
+- AC1, AC3 and AC5. Added 23 regression cases covering changed inputs during
+  measurement, unchanged paired scores with stale receipt identities, rehashed
+  report evidence, standard measurements without a successful admitted build,
+  and a legacy staged report awaiting publication. Invalid evidence failed
+  before a successful report could be published. The leases were released.
+- The ten affected Python modules passed 255 tests on the local branch, including
+  the new cases and existing standard, managed, fresh, release and recovery tests.
+- The Factory CI test selection and additional fresh, screening and release
+  tests passed 588 tests after applying the changes to a temporary tree with
+  M2 `9062394cc` and the local #435 branch. The patch applied cleanly.
+  Deterministic replay passed four tests in Chromium. The live Bluezone gate
+  skipped. The frontend suite passed 16 tests and the Vite build succeeded.
+
+Tests used Linux aarch64, Python 3.12.3, simulated GPU measurements and
+temporary mailboxes. The Python patch against `cfa8c1b1e` has SHA-256
+`7ff931de58b94f184f05c5f32893685701bb3e81b900d18915f911831835088f`
+from `git diff --binary HEAD -- '*.py' | sha256sum`. Live Bluezone hardware
+and Discord delivery verification remain pending.
+
+## Local M2 integration on 2026-12-21
+
+The candidate uses M2 `1826be15a`. The Lab worker shares builds under the
+paired GPU lease and keeps each measurement tied to its runtime. Standard
+receipt checks reject changed binaries, models and runtime types, including
+a number substituted for a Boolean. Replaying a verified report preserves
+the Lab evidence without repeating GPU work.
+
+- The Factory CI selection and 12 additional regression files passed 695
+  tests. The model catalog ran separately under `/tmp` for its redaction
+  checks. The six core wave and dispatcher files passed 235 tests again
+  in the working tree.
+- Additional Lab and backend checks passed 227 tests. Cockpit and Bluezone
+  user cases passed 60 tests together and one separately. The separate
+  UC6 run used an isolated socket namespace to leave port 5175 available
+  to the running Cockpit. Three live checks skipped.
+- Deterministic replay passed four tests and skipped the paid live gate.
+  The frontend passed 18 tests and the Vite production build succeeded.
+- A separate temporary tree combining this candidate with #458 at
+  `71870641f` passed 251 tests, including resident build lookup and
+  preservation of the verified report. These suites overlap.
+
+The Python diff from `git diff --binary --abbrev=9 1826be15a -- '*.py' | sha256sum`
+has SHA-256 `6f3f21f4c8bef58414cda906c427b9dee6b7ed6854a9561a8acbeadda89317e5`.
+GPU measurements used fixtures. The live Bluezone paired wave, its Manager
+receipts and Discord delivery remain unverified.

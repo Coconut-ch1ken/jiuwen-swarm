@@ -135,6 +135,183 @@ def test_readback_rejects_unpaired_candidate_even_with_matching_hashes(wave, def
             root, handoff, board, report['campaign_id'], sha256_file(report_path))
 
 
+def _change_standard_provenance(path, field, value):
+    evidence = gui_wave_executor.read_object(path)
+    if field in {'stock', 'model'}:
+        pins = gui_wave_executor.read_object(path.parent / 'inputs.json')['sha256']
+        evidence.setdefault('input_sha256', pins)[field] = value
+    elif value is None:
+        evidence.pop(field, None)
+    else:
+        evidence[field] = value
+    gui_wave_executor.write_json(path, evidence)
+    return evidence['results']
+
+
+def _assert_standard_wave_unpublished(root, gpus):
+    assert not (root / 'lab-report.json').exists()
+    mailbox = Mailbox(root / 'wave-lab' / 'mailbox')
+    rid, = mailbox.requests()
+    assert mailbox.thread(rid)['state'] == 'failed'
+    assert mailbox.latest(rid, 'report') is None
+    assert not default_dispatcher().status()['active_leases']
+    with gui_wave_isolation.gpu_locks(gpus):
+        pass
+
+
+@pytest.mark.parametrize('field', ['executable_sha256', 'model', 'stock'])
+def test_standard_wave_does_not_publish_stale_tier_provenance(wave, monkeypatch, field):
+    args, calls = wave
+    root, _, gpus, _, _ = args
+    benchmark = gui_wave_lab.benchmark
+
+    def stale_benchmark(*params, **kwargs):
+        rows = benchmark(*params, **kwargs)
+        candidate, = [row for row in rows if row.get('role') != 'baseline']
+        path = root / 'lab' / f"{candidate['id']}-tier1.json"
+        pair = _change_standard_provenance(path, field, '0' * 64)
+        assert pair == candidate['gpu_results']['tier1']
+        assert {row['gpu'] for row in pair} == set(gpus)
+        return rows
+
+    monkeypatch.setattr(gui_wave_lab, 'benchmark', stale_benchmark)
+    with pytest.raises(RuntimeError, match='provenance|admitted runtime|tier receipt'):
+        verify.bluezone_wave_dispatch.dispatch_wave(*args)
+    assert calls.count('build') == 1 and len(calls) == 9
+    _assert_standard_wave_unpublished(root, gpus)
+
+
+@pytest.mark.parametrize(('baseline', 'field', 'value'), [
+    pytest.param(False, 'executable_sha256', '0' * 64, id='candidate-executable'),
+    pytest.param(True, 'executable_sha256', '0' * 64, id='stock-executable'),
+    pytest.param(False, 'model', '0' * 64, id='model-input'),
+    pytest.param(False, 'stock', '0' * 64, id='stock-input'),
+    pytest.param(False, 'executable_sha256', None, id='missing-executable'),
+    pytest.param(False, 'input_sha256', None, id='missing-inputs'),
+    pytest.param(False, 'id', 'other-candidate', id='candidate-id'),
+    pytest.param(False, 'wave_id', 'other-wave', id='wave-id'),
+    pytest.param(False, 'tier', 2, id='wrong-tier'),
+    pytest.param(False, 'tier', True, id='boolean-tier'),
+    pytest.param(False, 'runtime', {'launch': {'--batch-size': '8'}}, id='runtime'),
+    pytest.param(False, 'gate_policy', 'quality_non_inferiority', id='gate-policy'),
+])
+def test_standard_readback_rejects_altered_provenance_with_matching_hashes(wave, baseline, field, value):
+    args, calls = wave
+    root, _, gpus, _, _ = args
+    handoff, board, _, _ = verify.bluezone_wave_dispatch.dispatch_wave(*args)
+    arm, = [row for row in board['results'] if (row.get('role') == 'baseline') == baseline]
+    receipt_path = root / 'lab' / f"{arm['id']}-tier1.json"
+    pair = _change_standard_provenance(receipt_path, field, value)
+    assert pair == arm['gpu_results']['tier1']
+    assert {row['gpu'] for row in pair} == set(gpus)
+
+    path = root / 'lab-report.json'
+    report = gui_wave_executor.read_object(path)
+    report['evidence'][str(receipt_path.relative_to(root))] = sha256_file(receipt_path)
+    gui_wave_executor.write_json(path, report)
+    calls.clear()
+    with pytest.raises(ValueError, match='provenance|admitted runtime|tier receipt'):
+        verify.bluezone_wave_dispatch.verify_wave_report(root, handoff, board, report['campaign_id'], sha256_file(path))
+    assert not calls
+
+
+def test_standard_readback_rejects_rehashed_model_inputs_outside_sealed_package(wave):
+    args, calls = wave
+    root = args[0]
+    handoff, board, _, receipt = verify.bluezone_wave_dispatch.dispatch_wave(*args)
+    mailbox = Mailbox(root / 'wave-lab' / 'mailbox')
+    package = mailbox.package(receipt['request_id'])
+    inputs_path = root / 'lab' / 'inputs.json'
+    inputs = gui_wave_executor.read_object(inputs_path)
+    inputs['sha256']['model'] = '0' * 64
+    gui_wave_executor.write_json(inputs_path, inputs)
+
+    report_path = root / 'lab-report.json'
+    report = gui_wave_executor.read_object(report_path)
+    report['evidence'][str(inputs_path.relative_to(root))] = sha256_file(inputs_path)
+    for row in board['results']:
+        for tier, pair in row['gpu_results'].items():
+            path = root / 'lab' / f"{row['id']}-{tier}.json"
+            assert _change_standard_provenance(path, 'model', inputs['sha256']['model']) == pair
+            report['evidence'][str(path.relative_to(root))] = sha256_file(path)
+    gui_wave_executor.write_json(report_path, report)
+
+    calls.clear()
+    with pytest.raises(ValueError, match='outside its sealed Lab package'):
+        verify.bluezone_wave_dispatch.verify_wave_report(
+            root, handoff, board, report['campaign_id'], sha256_file(report_path), package=package,
+        )
+    assert not calls
+
+
+@pytest.mark.parametrize('change', [
+    {'status': 'failed'}, {'base_commit': '0' * 40}, {'head_tree': '0' * 40}, {'image_built': True},
+])
+def test_standard_readback_rejects_rehashed_build_with_original_executable(wave, change):
+    args, _ = wave
+    root = args[0]
+    handoff, board, _, _ = verify.bluezone_wave_dispatch.dispatch_wave(*args)
+    delivery, = handoff['deliveries']
+    build_path = root / 'builds' / f"{delivery['combo_id']}.json"
+    build = gui_wave_executor.read_object(build_path)
+    assert build['executable_sha256'] == delivery['executable_sha256']
+    gui_wave_executor.write_json(build_path, {**build, **change})
+
+    path = root / 'lab-report.json'
+    report = gui_wave_executor.read_object(path)
+    report['evidence'][str(build_path.relative_to(root))] = sha256_file(build_path)
+    gui_wave_executor.write_json(path, report)
+    with pytest.raises(ValueError, match='build receipt|successful build'):
+        verify.bluezone_wave_dispatch.verify_wave_report(root, handoff, board, report['campaign_id'], sha256_file(path))
+
+
+@pytest.mark.parametrize('admitted', [False, True], ids=['unknown-candidate', 'no-executable'])
+def test_standard_wave_rejects_measurements_without_an_admitted_executable(wave, monkeypatch, admitted):
+    args, _ = wave
+    root, _, gpus, _, _ = args
+    native = verify.bluezone_wave_dispatch.bluezone_wave_worker.run_native
+
+    def alter_candidate(directory, inputs, gpus, deliveries, handoff, **kwargs):
+        board = native(directory, inputs, gpus, deliveries, handoff, **kwargs)
+        if admitted:
+            handoff['deliveries'][0]['executable_sha256'] = None
+            gui_wave_executor.write_json(directory / 'wave-handoff.json', handoff)
+        else:
+            candidate, = [row for row in board['results'] if row.get('role') != 'baseline']
+            original = candidate['id']
+            candidate['id'] += '-unknown'
+            for tier in candidate['gpu_results']:
+                receipt = directory / 'lab' / f'{original}-{tier}.json'
+                _change_standard_provenance(receipt, 'id', candidate['id'])
+                receipt.rename(directory / 'lab' / f"{candidate['id']}-{tier}.json")
+            gui_wave_executor.write_json(directory / f'{directory.name}-leaderboard.json', board)
+        return board
+
+    monkeypatch.setattr(verify.bluezone_wave_dispatch.bluezone_wave_worker, 'run_native', alter_candidate)
+    with pytest.raises(RuntimeError, match='requires an admitted candidate executable'):
+        verify.bluezone_wave_dispatch.dispatch_wave(*args)
+    _assert_standard_wave_unpublished(root, gpus)
+
+
+@pytest.mark.parametrize('changed_file', ['candidate', 'model', 'stock'])
+def test_standard_wave_rejects_inputs_changed_during_measurement(wave, monkeypatch, changed_file):
+    args, _ = wave
+    root, inputs, gpus, _, _ = args
+    measure = gui_wave_lab._measure_on_gpu
+
+    def change_input(binary, files, gpu, device, tier, vram_limit):
+        sample = measure(binary, files, gpu, device, tier, vram_limit)
+        if binary != inputs['stock'] and tier == 2 and gpu == next(reversed(gpus)):
+            path = binary if changed_file == 'candidate' else files[changed_file]
+            path.write_bytes(path.read_bytes() + b'changed')
+        return sample
+
+    monkeypatch.setattr(gui_wave_lab, '_measure_on_gpu', change_input)
+    with pytest.raises(RuntimeError, match='changed during measurement'):
+        verify.bluezone_wave_dispatch.dispatch_wave(*args)
+    _assert_standard_wave_unpublished(root, gpus)
+
+
 def test_verifier_checks_both_tiers_and_manager_receipt(seed):
     directory, peaks = seed
     report = verify._qualify(directory, 'a' * 32)
@@ -218,3 +395,17 @@ def test_verifier_timeout_reaps_before_cleanup_and_never_publishes_summary(wave,
     with pytest.raises(FileExistsError):
         verify.run(directory, 1)
     popen.assert_called_once()
+
+
+@pytest.mark.parametrize('error, code', [
+    ('No admitted candidate built successfully; see build receipts', 'lab_build_failed'),
+    ('No paired candidate measurements; see device receipts', 'lab_pair_incomplete'),
+    ('Bluezone report collection pending: Bad Gateway', 'lab_mailbox_unavailable'),
+    ('Bluezone HTTP requires separate Factory and Agent mailbox tokens', 'lab_mailbox_unavailable'),
+])
+def test_cockpit_identifies_lab_failure_without_exposing_worker_details(error, code):
+    from jiuwenswarm.factory import gui_wave_attempts
+
+    result = gui_wave_attempts.failure_details(f'{error} /private/worker', stage='lab')
+    assert result['error_id'] == code and result['stage'] == 'lab'
+    assert '/private/worker' not in result['reason']

@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from jiuwenswarm.factory import bluezone_wave_worker, lab_discord
+from jiuwenswarm.factory import gui_wave_executor, lab_discord
 from jiuwenswarm.factory.bluezone_wave_dispatch import BluezoneWaveAgent, WaveMeasurementError, dispatch_wave
 from jiuwenswarm.factory.gui_wave_isolation import gpu_locks
 from jiuwenswarm.factory.lab_discord_outbox import DiscordNotificationOutbox
@@ -96,7 +96,7 @@ def test_failed_wave_respects_notification_policy(wave, hook, monkeypatch, polic
     def fail(*args, **kwargs):
         raise RuntimeError('fixture build failure')
 
-    monkeypatch.setattr(bluezone_wave_worker, 'lab_python', fail)
+    monkeypatch.setattr(gui_wave_executor, 'lab_python', fail)
     with pytest.raises(WaveMeasurementError):
         dispatch_wave(*args)
     assert len(hook['received']) == expected

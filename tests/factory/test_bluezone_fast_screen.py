@@ -6,14 +6,15 @@ from copy import deepcopy
 from io import BytesIO
 import json
 from pathlib import Path
+import struct
+import sys
 import tarfile
 from types import SimpleNamespace
 
 import pytest
 
 from jiuwenswarm.factory import (
-    bluezone_resident as resident, bluezone_screen as screen, bluezone_wave_worker as worker,
-    engineering_report, gui_kernel_profile,
+    bluezone_resident as resident, bluezone_screen as screen, engineering_report, gui_kernel_profile,
     gui_wave_executor as executor, gui_wave_lab as lab, lab_build,
 )
 
@@ -186,20 +187,27 @@ def test_custody_keeps_distinct_runtime_arms_and_respects_the_gate(tmp_path, mon
                             read_artifact=lambda *args: artifact)
     monkeypatch.setattr(lab_manager, 'custody_receipt', lambda *args: 'receipt')
     nodes = [dict(kind='deliver', state='done', evidence_ids=['receipt'], node_id='node')]
-    rows = executor._delivery_sources(store, 'task', nodes, fast_screen=True)
+    rows = executor._delivery_sources(store, 'task', nodes)
     assert len(rows) == 3 and len({screen.delivery_key(row) for row in rows}) == 2
     assert all(row['gate_policy'] == 'quality_non_inferiority' for row in rows)
     assert screen.launch(rows[1]['runtime'])[0] == ['--batch-size', '32']
-    assert all('runtime' not in row for row in executor._delivery_sources(store, 'task', nodes))
+    arms['r1'].update(env={'GGML_CUDA_GRANITE_SSM_DECODE': '1'}, activation_markers=['SSM active'])
+    standard = executor._delivery_sources(store, 'task', nodes)
+    runtime = standard[1]['runtime']
+    assert runtime['activation_markers'] == ['SSM active']
+    cmd, env = lab._server(tmp_path / 'llama-server', dict(model=meta, cuda=tmp_path), 'left', 'localhost', runtime)
+    assert cmd[-2:] == ['--batch-size', '32'] and env['GGML_CUDA_GRANITE_SSM_DECODE'] == '1'
+    candidates = [dict(row, id=f'candidate-{i}') for i, row in enumerate(standard)]
+    assert len(executor._unique_launches(candidates)[0]) == 2
     arms['r0']['env'] = {'LD_PRELOAD': 'untrusted'}
     with pytest.raises(ValueError, match='environment'):
-        executor._delivery_sources(store, 'task', nodes, fast_screen=True)
+        executor._delivery_sources(store, 'task', nodes)
     arms.clear()
     for batch in (2, 4, 6, 8):
         args, env = screen.launch(dict(speculation=dict(mode='ngram-cache', batch=batch)))
         arms[f'b{batch}'] = dict(subject='src', args=args, env=env)
     package['contract']['document']['arms'] = [dict(id=name, role='candidate') for name in arms]
-    rows = executor._delivery_sources(store, 'task', nodes, fast_screen=True)
+    rows = executor._delivery_sources(store, 'task', nodes)
     assert [r['runtime']['speculation']['batch'] for r in rows] == [2, 4, 6, 8]
     assert len({screen.delivery_key(row) for row in rows}) == 4
 
@@ -232,7 +240,7 @@ def test_only_unique_effective_launches_can_take_finalist_slots(lab_run):
                              *[{'args': ['--batch-size', str(n)]} for n in (4, 8, 16)]]):
         rows.append(dict(candidates[i], source=source, arm=f'arm{i}',
                          runtime=screen.merged_runtime(defaults, screen.arm_runtime(arm))))
-    unique, skipped = worker._unique_launches(rows)
+    unique, skipped = executor._unique_launches(rows)
     assert [r['id'] for r in unique] == ['id1', 'id3', 'id4', 'id5']
     assert skipped == [dict(id='id2', duplicate_of='id1', status='duplicate_runtime',
                             stage1_ok=None, parity=None, gpu_results={})]
@@ -253,6 +261,8 @@ def test_switches_keep_same_source_distinct_and_reach_profile(tmp_path, monkeypa
                 'switches': {'LLAMA_MAMBA_BLOCK_FUSE': True}}
     arm = screen.arm_runtime(dict(env={'LLAMA_MAMBA_BLOCK_FUSE': '0'}, args=['--batch-size', '512']))
     one = dict(source=base, id='one', bundle=tmp_path / 'one', runtime={})
+    one['bundle'].write_bytes(b'source')
+    one['bundle_sha256'] = lab_build.sha256_file(one['bundle'])
     two = dict(one, runtime=arm, id='two')
     assert screen.delivery_key(one) != screen.delivery_key(two)
     assert screen.delivery_key(two) != screen.delivery_key(dict(two, gate_policy='quality_non_inferiority'))
@@ -275,17 +285,17 @@ def test_switches_keep_same_source_distinct_and_reach_profile(tmp_path, monkeypa
         return dict(base, app=str(app), executable_sha256=lab_build.sha256_file(binary),
                     status='succeeded', image_built=False, runtime=defaults)
 
-    monkeypatch.setattr(worker, 'lab_python', build)
+    monkeypatch.setattr(executor, 'lab_python', build)
     reused = {}
     args = builds, cache, tmp_path, 'managed', reused
-    first, exe1 = worker._stage_build(one, *args)
+    first, exe1 = executor._stage_build(one, *args)
     first['runtime'] = {}
-    second, exe2 = worker._stage_build(two, *args)
+    second, exe2 = executor._stage_build(two, *args)
     assert len(calls) == 1 and exe1 == exe2 and second['reused_from'] == 'one'
     assert second['runtime'] == defaults
     exe1.write_bytes(b'changed')
     with pytest.raises(ValueError, match='differs'):
-        worker._stage_build(two, *args)
+        executor._stage_build(two, *args)
 
 
 def stage_samples(tier, speed, *, token=0, short_window=False):
@@ -308,7 +318,10 @@ def lab_run(tmp_path, monkeypatch):
     calls = []
     binary = tmp_path / 'llama-server'
     binary.write_bytes(b'baseline')
-    inputs = dict(model=binary, stock=binary)
+    model = tmp_path / 'misleading-Q2_K.gguf'
+    key = b'general.file_type'
+    model.write_bytes(b'GGUF' + struct.pack('<IQQQ', 3, 0, 1, len(key)) + key + struct.pack('<II', 4, 15))
+    inputs = dict(model=model, stock=binary)
     gpus = {'left': '0', 'right': '1'}
     monkeypatch.setattr(lab, 'gpu_locks', lambda _gpus: nullcontext())
     contenders = []
@@ -322,6 +335,8 @@ def lab_run(tmp_path, monkeypatch):
     def measure(exe, inputs, gpu, device, tier, limit, runtime=None, libraries=None, single=False, resident=None):
         i = 0 if exe == binary else int(exe.name)
         calls.append((i, gpu, tier, single, runtime))
+        if 'server_log' in inputs:
+            inputs['server_log'].write_text(f'candidate {i} active on {gpu}\n')
         if i == 30 and gpu == 'left':
             raise RuntimeError('missing GPU')
         if tier in (screen.REFERENCES, screen.FORMAL_REFERENCES):
@@ -534,6 +549,8 @@ def test_disagreeing_stock_controls_abort_before_any_candidate(lab_run, monkeypa
 def test_resident_staging_links_once_and_rejects_untrusted_slots(tmp_path, monkeypatch):
     base = dict(base_commit='1' * 40, head_tree='2' * 40)
     row = dict(source=base, id='one', bundle=tmp_path / 'bundle')
+    row['bundle'].write_bytes(b'source')
+    row['bundle_sha256'] = lab_build.sha256_file(row['bundle'])
     builds = tmp_path / 'builds'
     cache = builds / '.warm-cache'
     slot = cache / 'slots' / ('a' * 20)
@@ -543,7 +560,7 @@ def test_resident_staging_links_once_and_rejects_untrusted_slots(tmp_path, monke
     binary.write_bytes(b'base')
     receipt = dict(base, app=str(app), slot=slot.name, executable_sha256=lab_build.sha256_file(binary),
                    status='succeeded', image_built=False)
-    monkeypatch.setattr(worker, 'lab_python', lambda *args, **kw: dict(receipt))
+    monkeypatch.setattr(executor, 'lab_python', lambda *args, **kw: dict(receipt))
     links = []
 
     def stage(build, source, dest):
@@ -552,13 +569,13 @@ def test_resident_staging_links_once_and_rejects_untrusted_slots(tmp_path, monke
 
     monkeypatch.setattr(resident, 'stage_driver', stage)
     args = builds, cache, tmp_path, 'managed', {}
-    first, binary1 = worker._stage_build(row, *args, resident=True)
-    second, binary2 = worker._stage_build(dict(row, id='two'), *args, resident=True)
+    first, binary1 = executor._stage_build(row, *args, resident=True)
+    second, binary2 = executor._stage_build(dict(row, id='two'), *args, resident=True)
     assert binary1 == binary2 and first['resident'] == second['resident']
     assert links == [(slot, builds / '.one/app', builds / '.one/driver')]
     receipt['slot'] = '../../outside'
     with pytest.raises(ValueError, match='slot'):
-        worker._stage_build(dict(row, id='three'), *args[:-1], {}, resident=True)
+        executor._stage_build(dict(row, id='three'), *args[:-1], {}, resident=True)
 
 
 def test_bad_visit_closes_its_session_and_both_cards_close_on_abort(monkeypatch):
@@ -579,6 +596,35 @@ def test_bad_visit_closes_its_session_and_both_cards_close_on_abort(monkeypatch)
             assert card.process is None and card.key is None and closed == [worker]
             raise RuntimeError('abort')
     assert closed == [worker, 'right']
+
+
+def test_resident_logs_stay_with_their_visit(tmp_path, monkeypatch):
+    binary = tmp_path / 'llama-server'
+    binary.write_bytes(b'candidate')
+    driver = tmp_path / resident.DRIVER
+    driver.write_bytes(b'driver')
+    candidate = dict(binary=binary, executable_sha256=lab_build.sha256_file(binary), runtime_libraries={},
+                     resident=dict(driver_sha256=lab_build.sha256_file(driver)))
+    worker = """
+import json, sys
+for visit, line in enumerate(sys.stdin, 1):
+    print('visit', visit, file=sys.stderr, flush=True)
+    receipt = dict(loads=1, contexts=visit, resets=visit, load_ms=1 if visit == 1 else 0)
+    print(json.dumps(dict(samples={}, receipt=receipt)), flush=True)
+"""
+    monkeypatch.setattr(resident, 'verify_libraries', lambda *args: None)
+    monkeypatch.setattr(resident, 'lab_command', lambda *args, **kwargs: [sys.executable, '-c', worker])
+    with resident.sessions(['left'], True) as pool:
+        for tier in (1, 2):
+            log = tmp_path / f'tier{tier}.log'
+            inputs = dict(model=tmp_path / 'model', cuda=tmp_path, server_log=log)
+            pool.cards['left'].measure(candidate, inputs, 'left', '0', tier)
+            assert log.read_text() == f'visit {tier}\n'
+        existing = tmp_path / 'tier1.log'
+        monkeypatch.setattr(resident, '_read', lambda *args: (_ for _ in ()).throw(RuntimeError('read failed')))
+        with pytest.raises(RuntimeError, match='read failed'):
+            pool.cards['left'].measure(candidate, dict(model=tmp_path / 'model', cuda=tmp_path, server_log=existing),
+                                       'left', '0', 1)
 
 
 def test_residency_partitions_static_settings_and_reuses_last_group():
@@ -642,7 +688,7 @@ def test_resident_full_tier1_is_independent_from_screening(lab_run, screened, tm
     assert sum(c[2] == 1 for c in calls) == (16 if screened else 24)
     assert sum(c[2] == 2 for c in calls) == 8
     assert rows['id32']['status'] == 'quality_pending'
-    assert rows['id12']['status'] == 'tier1_only'
+    assert rows['id12']['status'] == 'tier1_only' and rows['id12']['parity'] is None
     for name in ('id12', 'id32'):
         assert not engineering_report.Candidate('wave', 'board', name, rows[name], {}, False, False).eligible
         assert ('screen_ok' in rows[name]) == screened
@@ -663,3 +709,52 @@ def test_legacy_wave_keeps_existing_stages(lab_run):
     assert not any(c[3] for c in calls)
     assert len([r for r in rows if 'tier2' in r['gpu_results']]) == 5
     assert all('screen_ok' not in r for r in rows)
+    skipped, = [r for r in rows if 'tier2' not in r['gpu_results']]
+    assert skipped['stage1_ok'] and skipped['status'] == 'tier1_only' and skipped['parity'] is None
+
+
+@pytest.mark.parametrize('screened', [False, True])
+def test_wave_quant_comes_from_staged_gguf_header(lab_run, tmp_path, screened):
+    run, contenders, _ = lab_run
+    rows = run(contenders[:2], screened)
+    assert {r['quant'] for r in rows} == {'Q4_K_M'}
+    assert rows[-1]['id'] == 'stock-q4-k-m'
+    assert json.loads((tmp_path / 'lab/inputs.json').read_text())['quant'] == 'Q4_K_M'
+
+
+def test_filename_alone_cannot_pin_a_lab_quant(tmp_path):
+    model = tmp_path / 'model-Q2_K.gguf'
+    model.write_bytes(b'GGUF' + struct.pack('<IQQ', 3, 0, 0))
+    with pytest.raises(ValueError, match='no verifiable quantization'):
+        lab.staged_quant(model)
+
+
+def test_marker_hits_are_scoped_to_the_candidate_and_gpu(lab_run, tmp_path):
+    run, contenders, _ = lab_run
+    for row in contenders[:2]:
+        row['runtime']['activation_markers'] = ['candidate 1 active', 'on left']
+    run(contenders[:2], False)
+    for i in (1, 2):
+        receipt = json.loads((tmp_path / f'lab/id{i}-tier1.json').read_text())
+        assert set(receipt['server_logs']) == {'left', 'right'}
+        for gpu, log in receipt['server_logs'].items():
+            assert (tmp_path / 'lab' / log['file']).read_text() == f'candidate {i} active on {gpu}\n'
+            assert log['activation_markers'] == {'candidate 1 active': i == 1, 'on left': gpu == 'left'}
+
+
+def test_candidate_log_keeps_both_streams_out_of_driver_json(tmp_path, monkeypatch):
+    from jiuwenswarm.factory import gui_wave_isolation
+
+    # Exercise the actual measurement child and its stdout protocol without a GPU or a server.
+    binary = tmp_path / 'llama-server'
+    binary.write_text('#!/bin/sh\necho "kernel $LLAMA_MAMBA_BLOCK_FUSE"\necho diagnostics >&2\nexit 1\n')
+    binary.chmod(0o700)
+    monkeypatch.setattr(gui_wave_isolation, 'lab_command',
+                        lambda module, args, **kw: [sys.executable, '-m', module, *map(str, args)])
+    log = tmp_path / 'candidate.log'
+    runtime = screen.arm_runtime(dict(env={'LLAMA_MAMBA_BLOCK_FUSE': '1'}))
+    with pytest.raises(RuntimeError, match='exit=1'):
+        lab.lab_python('jiuwenswarm.factory.gui_wave_lab',
+                       ('measure', binary, 'model', tmp_path, 'left', '1', json.dumps(runtime)),
+                       stderr_path=log, timeout=30)
+    assert 'kernel 1' in log.read_text() and 'diagnostics' in log.read_text()

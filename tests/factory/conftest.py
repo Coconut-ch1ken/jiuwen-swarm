@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -91,6 +92,15 @@ def builder_disk(request, tmp_path, monkeypatch):
     (site / 'sitecustomize.py').write_text(
         'import shutil\nshutil.disk_usage = lambda path: shutil._ntuple_diskusage(34359738368, 0, 34359738368)\n')
     monkeypatch.setenv('PYTHONPATH', str(site) + os.pathsep + str(Path.cwd()))
+
+
+@pytest.fixture
+def bluezone_q2_model(tmp_path):
+    """Minimal GGUF v3 file with the Q2_K metadata used by the stock wave contract."""
+    model = tmp_path / 'tiny.gguf'
+    key = b'general.file_type'
+    model.write_bytes(b'GGUF' + struct.pack('<IQQQ', 3, 0, 1, len(key)) + key + struct.pack('<II', 4, 10))
+    return model
 
 
 @pytest.fixture

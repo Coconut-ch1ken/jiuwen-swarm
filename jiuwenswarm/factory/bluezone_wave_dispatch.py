@@ -20,7 +20,7 @@ from .lab_discord import DiscordReportNotifier, DiscordWebhookConfig
 from .lab_discord_outbox import DiscordNotificationOutbox
 from .lab_dispatcher import LabResult, default_dispatcher
 from .lab_http import RemoteError, RemoteMailbox, read_token
-from .lab_mailbox import Mailbox, MailboxError, request_id_for
+from .lab_mailbox import SHA256, Mailbox, MailboxError, request_id_for
 from .lab_manager import LabManager, delivery_report_message, package_run_id
 from .lab_report_custody import read_received_report
 from .redact import sanitize
@@ -95,7 +95,7 @@ def _compose(manager, task, inputs, deliveries, handoff, seed):
             raise ValueError('Duplicate Bluezone wave subject')
         identity = {key: row[key] for key in ('package_id', 'custody_id', 'bundle_sha256')}
         identity.update({key: row['source'][key] for key in ('base_commit', 'head_tree')})
-        if handoff.get('fast_screen') or handoff.get('resident'):
+        if bluezone_wave_worker.is_managed(handoff):
             identity.update(arm=row['arm'], runtime=row['runtime'], gate_policy=row.get('gate_policy', 'bit_exact'))
         subjects[row['id']] = dict(kind='source', identity=identity, transfer='none')
     purpose = 'Qualify the pinned seed against stock.' if seed else 'Build admitted sources and measure paired decode.'
@@ -195,7 +195,7 @@ def _check_managed(directory, handoff, board, measured):
         raise ValueError('Repeated Bluezone leaderboard identity')
     if measured is not None:
         if (measured.get('resident', False) is not handoff.get('resident', False)
-                or measured['gpu_ids'] != handoff['gpu_ids'] or measured['kv'] != gui_wave_lab.KV):
+                or ((handoff.get('fast_screen') or handoff.get('resident')) and measured['kv'] != gui_wave_lab.KV)):
             raise ValueError('Bluezone measurement inputs differ from the managed wave')
         stock = rows.pop('stock-' + measured['quant'].lower().replace('_', '-'), {})
         if stock.get('role') != 'baseline':
@@ -205,7 +205,12 @@ def _check_managed(directory, handoff, board, measured):
                     or measured.get('shortlist') != bluezone_screen.SHORTLIST):
                 raise ValueError('Invalid Bluezone screen settings')
             _check_screening(read_object(directory / 'lab' / 'screening.json'), rows, stock)
-    if rows.keys() != {d['combo_id'] for d in handoff['deliveries']}:
+    deliveries = {d['combo_id']: d for d in handoff['deliveries']}
+    for name, row in rows.items():
+        executable = deliveries.get(name, {}).get('executable_sha256')
+        if row.get('gpu_results') and (not isinstance(executable, str) or not SHA256.fullmatch(executable)):
+            raise ValueError('Bluezone tier receipt requires an admitted candidate executable')
+    if rows.keys() != deliveries.keys():
         raise ValueError('Bluezone leaderboard differs from the admitted deliveries')
     owners = {}
     for delivery in handoff['deliveries']:
@@ -217,8 +222,12 @@ def _check_managed(directory, handoff, board, measured):
             if row.get('status') != 'build_failed' or pairs or build != row:
                 raise ValueError('Bluezone build failure differs from the leaderboard')
             continue
-        if (row.get('role') == 'baseline' or build['executable_sha256'] != delivery['executable_sha256']
-                or build['runtime'] != delivery['runtime'] or build.get('resident') != delivery.get('resident')):
+        if (row.get('role') == 'baseline' or build.get('status') != 'succeeded'
+                or build.get('image_built') is not False
+                or any(build.get(key) != delivery['source'][key] for key in ('base_commit', 'head_tree'))
+                or build.get('executable_sha256') != delivery['executable_sha256']
+                or digest_of(build['runtime']) != digest_of(delivery['runtime'])
+                or build.get('resident') != delivery.get('resident')):
             raise ValueError('Bluezone managed launch differs from its build receipt')
         owner = owners.setdefault(bluezone_screen.delivery_key(delivery), name)
         if owner != name:
@@ -233,15 +242,18 @@ def _check_managed(directory, handoff, board, measured):
             raise ValueError('Bluezone resident visits are incomplete or repeated')
 
 
-def _check_managed_pair(handoff, measured, delivery, tier, receipt):
-    candidate = delivery is not None
-    expected = dict(wave_id=handoff['campaign_id'], input_sha256=measured['sha256'],
+def _check_pair_provenance(handoff, inputs, delivery, row_id, tier, receipt):
+    expected = dict(id=row_id, wave_id=handoff['campaign_id'], input_sha256=inputs['sha256'],
                     tier='screen' if tier == 'screen' else int(tier[-1]),
-                    executable_sha256=delivery['executable_sha256'] if candidate else measured['sha256']['stock'],
-                    runtime=delivery['runtime'] if candidate else {},
-                    gate_policy=delivery.get('gate_policy', 'bit_exact') if candidate else 'bit_exact')
-    if any(receipt.get(key) != value for key, value in expected.items()):
-        raise ValueError('Bluezone device receipt differs from the admitted runtime')
+                    executable_sha256=delivery['executable_sha256'] if delivery else inputs['sha256']['stock'],
+                    runtime=delivery.get('runtime', {}) if delivery else {},
+                    gate_policy=delivery.get('gate_policy', 'bit_exact') if delivery else 'bit_exact')
+    # Preserve JSON types inside runtime settings as well as the tier (true is not 1).
+    if digest_of({key: receipt.get(key) for key in expected}) != digest_of(expected):
+        raise ValueError('Bluezone tier receipt provenance differs from the admitted wave')
+
+
+def _check_managed_pair(handoff, delivery, receipt):
     for item in receipt['results']:
         seconds = item.get('gpu_seconds')
         if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
@@ -252,7 +264,7 @@ def _check_managed_pair(handoff, measured, delivery, tier, receipt):
             continue
         if not 0 < item['vram_peak_mib'] <= handoff['vram_limit_mib']:
             raise ValueError('Bluezone VRAM outside the admitted budget')
-        if candidate and handoff.get('resident'):
+        if delivery is not None and handoff.get('resident'):
             visit = item.get('resident') or {}
             if (visit.get('driver_sha256') != delivery['resident']['driver_sha256']
                     or type(visit.get('contexts')) is not int or visit['contexts'] < 1):
@@ -285,10 +297,24 @@ def _check_paired_controls(rows, deliveries):
             raise ValueError(f'Invalid Bluezone paired control for {tier}')
 
 
-def _native_report(directory, handoff, board):
+def _measurement_inputs(lab, handoff, package):
+    inputs = read_object(lab / 'inputs.json')
+    pins = inputs.get('sha256')
+    if (inputs.get('gpu_ids') != handoff['gpu_ids'] or not isinstance(pins, dict)
+            or pins.keys() != {'stock', 'model'}
+            or any(not isinstance(digest, str) or not SHA256.fullmatch(digest) for digest in pins.values())):
+        raise ValueError('Invalid Bluezone measurement input provenance')
+    if package is not None:
+        subject = package['contract']['document']['subject']
+        if pins != dict(stock=subject['engine']['revision'], model=subject['model']['files'][0]['sha256']):
+            raise ValueError('Bluezone benchmark used inputs outside its sealed Lab package')
+    return inputs
+
+
+def _native_report(directory, handoff, board, *, package=None):
     files = [directory / 'builds' / (row['combo_id'] + '.json') for row in handoff['deliveries']]
     lab = directory / 'lab'
-    managed = handoff.get('fast_screen') or handoff.get('resident')
+    managed = bluezone_wave_worker.is_managed(handoff)
     deliveries = {delivery['combo_id']: delivery for delivery in handoff['deliveries']}
     measured = any(row.get('gpu_results') for row in board['results'])
     gpus = set(handoff['gpu_ids'])
@@ -300,22 +326,25 @@ def _native_report(directory, handoff, board):
     for path in files:
         if not path.is_relative_to(directory) or path.resolve(strict=True) != path or not path.is_file():
             raise ValueError('Native evidence must belong to the current wave')
+    inputs = _measurement_inputs(lab, handoff, package) if measured and (managed or package is not None) else None
     if managed:
-        inputs = read_object(lab / 'inputs.json') if measured else None
         _check_managed(directory, handoff, board, inputs)
     stages = ('screen', 'tier1', 'tier2') if handoff.get('fast_screen') else ('tier1', 'tier2')
     for row in board['results']:
-        for tier, pair in row.get('gpu_results', {}).items():
+        pairs = row.get('gpu_results', {})
+        delivery = deliveries.get(row['id'])
+        for tier, pair in pairs.items():
             path = lab / f"{row['id']}-{tier}.json"
             if (tier not in stages or len(pair) != 2 or len(gpus) != 2 or path.parent != lab
                     or path.resolve(strict=True) != path or not path.is_file()
                     or {item['gpu'] for item in pair} != gpus):
                 raise ValueError('Bluezone tier receipt differs from the leaderboard or leased GPUs')
             receipt = read_object(path)
-            if receipt['results'] != pair or (managed and receipt.get('id') != row['id']):
+            if receipt.get('results') != pair:
                 raise ValueError('Bluezone tier receipt differs from the leaderboard or leased GPUs')
             if managed:
-                _check_managed_pair(handoff, inputs, deliveries.get(row['id']), tier, receipt)
+                _check_pair_provenance(handoff, inputs, delivery, row['id'], tier, receipt)
+                _check_managed_pair(handoff, delivery, receipt)
             files.append(path)
     return dict(schema='factory.bluezone-lab-report/1', campaign_id=handoff['continuous_campaign_id'],
                 wave_id=directory.name, target_profile=BLUEZONE,
@@ -326,9 +355,9 @@ def _native_report(directory, handoff, board):
                 results=board['results'])
 
 
-def verify_wave_report(directory, handoff, board, campaign_id, digest):
+def verify_wave_report(directory, handoff, board, campaign_id, digest, *, package=None):
     path = campaign_report(directory, campaign_id, digest)
-    if read_object(path) != _native_report(directory, handoff, board):
+    if read_object(path) != _native_report(directory, handoff, board, package=package):
         raise ValueError('Bluezone report differs from retained wave evidence')
 
 
@@ -388,16 +417,10 @@ class BluezoneWaveAgent(LabAgent):
                 board = bluezone_wave_worker.run_native(wave.directory, wave.inputs, wave.gpus, wave.deliveries,
                                                         handoff, release=wave.release, fresh=wave.fresh)
             wave.check_handoff(handoff)
-            if any(row.get('gpu_results') for row in board['results']):
-                measured = read_object(wave.directory / 'lab' / 'inputs.json')
-                subject = package['contract']['document']['subject']
-                pins = dict(stock=subject['engine']['revision'], model=subject['model']['files'][0]['sha256'])
-                if measured['gpu_ids'] != list(wave.gpus) or measured['sha256'] != pins:
-                    raise ValueError('Bluezone benchmark used inputs outside its sealed Lab package')
             # Match the on-disk tier receipts even if a device error contained a secret.
             board = sanitize(board)
             path = wave.directory / REPORT
-            write_json(path, _native_report(wave.directory, handoff, board))
+            write_json(path, _native_report(wave.directory, handoff, board, package=package))
             message = self.report(rid, _fields(package, board), {REPORT: path})
             self._pin_report(rid, message['body'], message['files'])
         except Exception as exc:
@@ -478,6 +501,11 @@ class _WaveRunner:
                 if digest is None:
                     self.agent.fail(rid, 'Bluezone report publication did not complete')
                     raise ValueError('Expected the original published Bluezone report')
+                try:
+                    self._verified_results(sealed, published['report_sha256'])
+                except (OSError, ValueError, KeyError, TypeError):
+                    self.agent.fail(rid, 'Staged Bluezone report failed evidence verification')
+                    raise
                 # The staged report survived a failure before the mailbox committed it.
                 self.agent.retry_report(rid, digest)
             self.agent.check_publication(rid, sealed)
@@ -494,9 +522,9 @@ class _WaveRunner:
             delivery['executable_sha256'] = None
             if self.handoff.get('resident'):
                 delivery.pop('resident')
-            if self.handoff.get('fast_screen') or self.handoff.get('resident'):
+            if bluezone_wave_worker.is_managed(self.handoff):
                 effective = delivery['runtime']
-                if bluezone_screen.merged_runtime(effective, expected['runtime']) != effective:
+                if digest_of(bluezone_screen.merged_runtime(effective, expected['runtime'])) != digest_of(effective):
                     raise ValueError('Bluezone build overrode an admitted arm setting')
                 delivery['runtime'] = expected['runtime']
         if digest_of(admitted) != digest_of(self.handoff):
@@ -521,17 +549,22 @@ class _WaveRunner:
                     self.directory, self.inputs, self.gpus, contenders, ranked, options)
         return receipt
 
-    def _reconcile(self, job, rid, package, observed):
-        if not observed.get('valid'):
-            raise ValueError(f"Lab Manager rejected Bluezone report: {observed.get('problems')}")
-        report = observed['report']
-        attached, = report['files']
+    def _verified_results(self, package, report_sha256):
         handoff = read_object(self.directory / 'wave-handoff.json')
         board = read_object(self.directory / f'{self.directory.name}-leaderboard.json')
         self.check_handoff(handoff)
         if board['campaign_id'] != self.directory.name or board['target'] != BLUEZONE:
             raise ValueError('Lab results do not identify the current wave and device pair')
-        verify_wave_report(self.directory, handoff, board, self.handoff['continuous_campaign_id'], attached['sha256'])
+        verify_wave_report(self.directory, handoff, board, self.handoff['continuous_campaign_id'], report_sha256,
+                           package=package)
+        return handoff, board
+
+    def _reconcile(self, job, rid, package, observed):
+        if not observed.get('valid'):
+            raise ValueError(f"Lab Manager rejected Bluezone report: {observed.get('problems')}")
+        report = observed['report']
+        attached, = report['files']
+        handoff, board = self._verified_results(package, attached['sha256'])
         artifact = self.manager.store.read_artifact(self.wave_task_id, attached['artifact_id'])
         if (attached['name'] != REPORT or report['lab'] != self.agent.identity
                 or report['package_id'] != self.package_id or report['request_id'] != rid
@@ -606,9 +639,12 @@ def dispatch_wave(directory, inputs, gpus, deliveries, handoff, *, release=None,
         raise ValueError('Invalid Bluezone dispatch identity')
     if any(type(handoff.get(key, False)) is not bool for key in ('fast_screen', 'resident')):
         raise ValueError('Bluezone managed runtime settings must be boolean')
-    managed = handoff.get('fast_screen') or handoff.get('resident')
-    if managed and (release is not None or fresh is not None or seed is not None):
+    managed = bluezone_wave_worker.is_managed(handoff)
+    if (handoff.get('fast_screen') or handoff.get('resident')) and (
+            release is not None or fresh is not None or seed is not None):
         raise ValueError('Managed runtime options cannot be used for fresh or release qualification')
+    if handoff.get('release_gate') != release or handoff.get('fresh_inputs') != fresh:
+        raise ValueError('Bluezone qualification inputs differ from the admitted wave')
     # Compare the original identities before redacting repository URLs in the retained handoff.
     for row, delivery in zip(deliveries, handoff['deliveries'], strict=True):
         if (row['id'] != delivery['combo_id']

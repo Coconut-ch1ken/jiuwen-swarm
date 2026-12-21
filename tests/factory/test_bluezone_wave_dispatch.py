@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from jiuwenswarm.factory import (
-    bluezone_resident, bluezone_screen as screen, bluezone_wave_worker, fresh_bluezone, gui_wave_executor,
+    bluezone_resident, bluezone_screen as screen, fresh_bluezone, gui_wave_executor,
     gui_wave_isolation, gui_wave_lab, kernel_profile,
 )
 from jiuwenswarm.factory.bluezone_wave_dispatch import WaveMeasurementError, dispatch_wave
@@ -35,7 +35,7 @@ def mismatch_tier():
 
 
 @pytest.fixture
-def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier):
+def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier, bluezone_q2_model):
     for name in ('MAILBOX_URL', 'FACTORY_TOKEN', 'AGENT_TOKEN', 'FACTORY_TOKEN_FILE', 'AGENT_TOKEN_FILE'):
         monkeypatch.delenv('FACTORY_BLUEZONE_LAB_' + name, raising=False)
     monkeypatch.setenv('FACTORY_HOME', str(tmp_path / 'factory'))
@@ -45,18 +45,18 @@ def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier):
     directory = tmp_path / gui_wave_executor.wave_id(campaign, 1)
     directory.mkdir()
     gpus = {GPU0: '0', GPU1: '1'}
-    inputs = dict(cuda=tmp_path / 'cuda', model=tmp_path / 'tiny.gguf', stock=tmp_path / 'stock',
+    inputs = dict(cuda=tmp_path / 'cuda', model=bluezone_q2_model, stock=tmp_path / 'stock',
                   profile=tmp_path / 'profile.json')
     inputs['profile'].write_bytes(b'{}')
-    inputs['cuda'].mkdir()
-    inputs['model'].write_bytes(b'GGUF')
+    (inputs['cuda'] / 'bin').mkdir(parents=True)
+    (inputs['cuda'] / 'bin/nvcc').write_bytes(b'fixture compiler')
     inputs['stock'].write_bytes(b'stock')
     bundle = tmp_path / 'source.bundle'
     bundle.write_bytes(b'admitted source')
     source = dict(base_commit='a' * 40, head_tree='b' * 40)
     name = directory.name + '-1'
     metadata = dict(source=source, batch_id=directory.name + '-batch1', bundle_sha256=sha256_file(bundle),
-                    package_id='source-package', node_id='deliver', gate_policy='bit_exact')
+                    package_id='source-package', node_id='deliver', gate_policy='bit_exact', arm='arm1', runtime={})
     delivery = dict(metadata, id=name, bundle=bundle, custody_id='custody-1', artifact_id='source-1')
     handoff = dict(schema='factory.wave-handoff/1', campaign_id=directory.name, continuous_campaign_id=campaign,
                    target_profile=BLUEZONE, dimension_shape=dict(C=1, D=1, R=1), parent_winner=None,
@@ -67,15 +67,22 @@ def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier):
 
     def build(module, args, **kwargs):
         assert module == 'jiuwenswarm.factory.gui_wave_lab'
-        action, path, cache, cuda = args
+        action, path, cache, cuda, *options = args
         assert action == 'build' and Path(path).read_bytes() == b'admitted source'
         assert cuda == inputs['cuda']
+        if options:
+            mode, ccache, jobs = options
+            assert mode == 'managed' and ccache.is_dir() and jobs >= 1
+            assert path != bundle and path in kwargs['readonly']
+        _assert_pair_held(lock_dir)
         calls.append('build')
         app = Path(cache) / 'app'
         app.mkdir()
         binary = app / 'llama-server'
         binary.write_bytes(b'candidate')
-        return dict(source, app=str(app), executable_sha256=sha256_file(binary), status='succeeded', image_built=False)
+        binary.chmod(0o755)
+        return dict(source, app=str(app), executable_sha256=sha256_file(binary), status='succeeded',
+                    image_built=False, runtime={}, runtime_libraries={})
 
     def measure(binary, inputs, gpu, device, tier, vram_limit):
         assert device == gpus[gpu] and vram_limit == handoff['vram_limit_mib']
@@ -87,14 +94,14 @@ def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier):
                       decode_tok_s=60 if candidate else 50, ttft_ms=10, itl_p95_ms=2)
         return {w['id']: [sample] * tier for w in gui_wave_lab.WORKLOADS if w['tier'] <= tier}, 12000
 
-    monkeypatch.setattr(bluezone_wave_worker, 'lab_python', build)
+    monkeypatch.setattr(gui_wave_executor, 'lab_python', build)
     monkeypatch.setattr(gui_wave_lab, '_measure_on_gpu', measure)
     return (directory, inputs, gpus, [delivery], handoff), calls
 
 
 def test_paired_wave_retains_verified_report_and_replays_without_execution(wave, tmp_path):
     args, calls = wave
-    directory, _, gpus, deliveries, original = args
+    directory, inputs, gpus, deliveries, original = args
     handoff, board, contenders, receipt = dispatch_wave(*deepcopy(args))
     dispatcher = default_dispatcher(tmp_path / 'jobs.sqlite')
     job = dispatcher.get_job(receipt['job_id'])
@@ -110,11 +117,17 @@ def test_paired_wave_retains_verified_report_and_replays_without_execution(wave,
     winner, = gui_wave_executor._ranked(handoff, board)
     assert winner['id'] == deliveries[0]['id'] and winner['speedup_vs_same_quant'] == pytest.approx(1.2)
     baseline, = [row for row in board['results'] if row.get('role') == 'baseline']
-    for row in (baseline, winner):
-        for tier in ('tier1', 'tier2'):
-            evidence = json.loads((directory / 'lab' / f"{row['id']}-{tier}.json").read_text())
+    pins = {name: sha256_file(inputs[name]) for name in ('stock', 'model')}
+    for row, executable in ((baseline, pins['stock']), (winner, handoff['deliveries'][0]['executable_sha256'])):
+        for tier in (1, 2):
+            key = f'tier{tier}'
+            evidence = gui_wave_executor.read_object(directory / 'lab' / f"{row['id']}-{key}.json")
             assert set(evidence['samples']) == set(gpus)
-            assert evidence['results'] == row['gpu_results'][tier]
+            assert evidence['results'] == row['gpu_results'][key]
+            assert evidence['id'] == row['id'] and evidence['wave_id'] == directory.name
+            assert evidence['tier'] == tier and type(evidence['tier']) is int
+            assert evidence['executable_sha256'] == executable and evidence['input_sha256'] == pins
+            assert evidence['runtime'] == {} and evidence['gate_policy'] == 'bit_exact'
     assert calls[0] == 'build'
     assert sorted(calls[1:]) == sorted((arm, tier, gpu) for arm in (b'stock', b'candidate')
                                        for tier in (1, 2) for gpu in gpus)
@@ -135,12 +148,11 @@ def managed_wave(wave, monkeypatch, lock_dir):
         deliveries.append(dict(original, id=name, arm=f'arm{i}', runtime=runtime))
         handoff['deliveries'].append(dict(admitted, combo_id=name, arm=f'arm{i}', runtime=runtime))
     handoff['dimension_shape']['R'] = len(deliveries)
-    compile_source = bluezone_wave_worker.lab_python
+    compile_source = gui_wave_executor.lab_python
 
     def build(module, command, **kwargs):
-        _assert_pair_held(lock_dir)
-        assert command[-1] == 'managed'
-        result = compile_source(module, command[:-1], **kwargs)
+        assert command[4] == 'managed'
+        result = compile_source(module, command, **kwargs)
         slot = Path(command[2]) / 'slots' / ('a' * 20)
         slot.mkdir(parents=True)
         return dict(result, slot=slot.name, runtime=defaults, runtime_libraries={})
@@ -158,8 +170,10 @@ def managed_wave(wave, monkeypatch, lock_dir):
         _assert_pair_held(lock_dir)
         assert device == gpus[gpu] and limit == handoff['vram_limit_mib']
         if binary == inputs['stock']:
-            assert tier in (screen.REFERENCES, screen.FORMAL_REFERENCES)
             calls.append((gpu, tier, 'stock'))
+            if tier in (1, 2):
+                return stage_samples(tier, 50), 10
+            assert tier in (screen.REFERENCES, screen.FORMAL_REFERENCES)
             return screen.stock_references(lambda t, _: stage_samples(t, 50), include_screen=tier == screen.REFERENCES), 10
         if resident:
             card, candidate = resident
@@ -176,31 +190,37 @@ def managed_wave(wave, monkeypatch, lock_dir):
                                      loads=1, contexts=card.visit, resets=card.visit, load_ms=100 if card.visit == 1 else 0)
         return samples, 10
 
-    monkeypatch.setattr(bluezone_wave_worker, 'lab_python', build)
+    monkeypatch.setattr(gui_wave_executor, 'lab_python', build)
     monkeypatch.setattr(gui_wave_isolation, 'lab_python', link)
     monkeypatch.setattr(gui_wave_lab, '_measure_on_gpu', measure)
     return args, calls
 
 
-@pytest.mark.parametrize('fast_screen,resident', [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize('fast_screen,resident', [(False, False), (True, False), (False, True), (True, True)])
 def test_managed_queue_shares_build_but_measures_each_distinct_launch_once(managed_wave, fast_screen, resident):
     args, calls = managed_wave
     directory, _, gpus, deliveries, original = args
     original.update(fast_screen=fast_screen, resident=resident)
-    handoff, board, contenders, receipt = dispatch_wave(*deepcopy(args))
+    handoff, board, contenders, receipt = dispatch_wave(*args)
     assert default_dispatcher().get_job(receipt['job_id']).state == 'completed'
     assert default_dispatcher().status()['active_leases'] == {}
     owner, duplicate, alternate = [row['id'] for row in deliveries]
     assert [c['id'] for c in contenders] == [owner, alternate]
     assert contenders[0]['binary'] == contenders[1]['binary']
-    assert [c['runtime'] for c in contenders] == [handoff['deliveries'][i]['runtime'] for i in (0, 2)]
+    for candidate, i in zip(contenders, (0, 2), strict=True):
+        expected_runtime = {'switches': {'LLAMA_MAMBA_BLOCK_FUSE': True}, **deliveries[i]['runtime']}
+        assert candidate['runtime'] == handoff['deliveries'][i]['runtime'] == expected_runtime
+        evidence = gui_wave_executor.read_object(directory / 'lab' / f"{candidate['id']}-tier1.json")
+        assert evidence['runtime'] == expected_runtime
     assert [row['id'] for row in gui_wave_executor._ranked(handoff, board)] == [alternate, owner]
     alias = next(row for row in board['results'] if row['id'] == duplicate)
     assert alias['status'] == 'duplicate_runtime' and alias['duplicate_of'] == owner and not alias['gpu_results']
     stages = (screen.SCREEN, 1, 2) if fast_screen else (1, 2)
-    reference = screen.REFERENCES if fast_screen else screen.FORMAL_REFERENCES
+    references = (1, 2)
+    if fast_screen or resident:
+        references = (screen.REFERENCES if fast_screen else screen.FORMAL_REFERENCES,)
     expected = ['build', 'link'] if resident else ['build']
-    expected.extend((gpu, reference, 'stock') for gpu in gpus)
+    expected.extend((gpu, reference, 'stock') for gpu in gpus for reference in references)
     expected.extend((gpu, stage, batch) for gpu in gpus for stage in stages for batch in (None, '16'))
     assert Counter(calls) == Counter(expected)
     report = Mailbox(directory / 'wave-lab' / 'mailbox').latest(receipt['request_id'], 'report')['body']
@@ -209,26 +229,49 @@ def test_managed_queue_shares_build_but_measures_each_distinct_launch_once(manag
     }
     assert {row['test_id'] for row in report['not_run']} == {f'{duplicate}-tier1', f'{duplicate}-tier2'}
     calls.clear()
-    assert dispatch_wave(*deepcopy(args)) == (handoff, board, contenders, receipt)
+    assert dispatch_wave(*args) == (handoff, board, contenders, receipt)
+    tier = 'screen' if fast_screen else 'tier1'
     path = (contenders[0]['binary'].parent / bluezone_resident.DRIVER if resident
-            else directory / 'lab' / f'{owner}-screen.json')
+            else directory / 'lab' / f'{owner}-{tier}.json')
     path.write_bytes(path.read_bytes() + b' ')
     with pytest.raises(ValueError):
-        dispatch_wave(*deepcopy(args))
+        dispatch_wave(*args)
     assert not calls
 
 
+@pytest.mark.parametrize('fast_screen', [False, True])
 @pytest.mark.parametrize('change', [
     dict(arm='different'), dict(runtime={'launch': {'--batch-size': '8'}}),
     dict(gate_policy='quality_non_inferiority'),
 ])
-def test_managed_dispatch_rejects_changes_to_admitted_arm_before_build(managed_wave, change):
+def test_managed_dispatch_rejects_changes_to_admitted_arm_before_build(managed_wave, change, fast_screen):
     args, calls = managed_wave
-    args[-1]['fast_screen'] = True
+    args[-1]['fast_screen'] = fast_screen
     args[-1]['deliveries'][0].update(change)
     with pytest.raises(ValueError, match='source custody'):
         dispatch_wave(*args)
     assert not calls
+
+
+def test_standard_dispatch_rejects_numeric_switch_in_boolean_runtime(managed_wave, monkeypatch):
+    args, _ = managed_wave
+    benchmark = gui_wave_lab.benchmark
+
+    def invalid_runtime(directory, *params, **options):
+        rows = benchmark(directory, *params, **options)
+        path = directory / 'lab' / f"{args[3][0]['id']}-tier1.json"
+        evidence = gui_wave_executor.read_object(path)
+        switches = evidence['runtime']['switches']
+        assert switches['LLAMA_MAMBA_BLOCK_FUSE'] is True
+        switches['LLAMA_MAMBA_BLOCK_FUSE'] = 1
+        gui_wave_executor.write_json(path, evidence)
+        return rows
+
+    monkeypatch.setattr(gui_wave_lab, 'benchmark', invalid_runtime)
+    with pytest.raises(RuntimeError, match='provenance'):
+        dispatch_wave(*args)
+    assert not (args[0] / 'lab-report.json').exists()
+    assert default_dispatcher().status()['active_leases'] == {}
 
 
 def test_managed_dispatch_rejects_unmetered_formal_sample(managed_wave, monkeypatch):
@@ -297,28 +340,33 @@ def test_ssh_source_checked_before_redaction_and_replayed_safely(wave):
 @pytest.mark.parametrize('fresh', [False, True])
 def test_no_successful_build_fails_job_and_retains_diagnostics_on_replay(wave, monkeypatch, fresh):
     args, calls = wave
-    directory, inputs, gpus, deliveries, _ = args
+    directory, inputs, gpus, deliveries, handoff = args
 
     def fail(*args, **kwargs):
         calls.append('failed build')
         raise RuntimeError('Compiler failed')
 
-    monkeypatch.setattr(bluezone_wave_worker, 'lab_python', fail)
+    monkeypatch.setattr(gui_wave_executor, 'lab_python', fail)
     options = {}
     if fresh:
         # Fresh certification still measures stock when all candidates failed.
         deliveries[0]['cell'] = [1, 1, 1]
-        options['fresh'] = {}
+        pins = {key: sha256_file(inputs[key]) for key in ('stock', 'model')}
+        identity = dict(model=dict(fresh_bluezone.MODEL, filename=inputs['model'].name, sha256=pins['model']),
+                        stock=dict(executable_sha256=pins['stock'], runtime_libraries={}))
+        handoff['fresh_inputs'] = options['fresh'] = identity
 
         def stock_only(path, files, devices, contenders, budget, **kwargs):
             assert not contenders
             lab = path / 'lab'
             lab.mkdir()
-            pins = {key: sha256_file(inputs[key]) for key in ('stock', 'model')}
-            gui_wave_executor.write_json(lab / 'inputs.json', dict(gpu_ids=list(gpus), sha256=pins))
+            gui_wave_executor.write_json(lab / 'inputs.json', dict(gpu_ids=list(gpus), sha256=pins, fresh_inputs=identity))
             pair = [dict(gpu=g, parity=True, decode_tok_s=50) for g in devices]
             for tier in (1, 2):
-                gui_wave_executor.write_json(lab / f'stock-q4-k-m-tier{tier}.json', dict(results=pair))
+                gui_wave_executor.write_json(lab / f'stock-q4-k-m-tier{tier}.json', dict(
+                    id='stock-q4-k-m', tier=tier, wave_id=path.name, executable_sha256=pins['stock'],
+                    input_sha256=pins, runtime={}, results=pair,
+                ))
             return [dict(id='stock-q4-k-m', role='baseline', gpu_results=dict(tier1=pair, tier2=pair))]
 
         monkeypatch.setattr(gui_wave_lab, 'benchmark', stock_only)
@@ -345,13 +393,21 @@ def test_failed_sibling_does_not_disqualify_measured_candidate(wave, monkeypatch
     second = deliveries[0]['id'] + '-second'
     deliveries.append(dict(deliveries[0], id=second))
     handoff['deliveries'].append(dict(handoff['deliveries'][0], combo_id=second))
-    build = bluezone_wave_worker.lab_python
+    build = gui_wave_executor.lab_python
 
-    def fail_first(*params, **kwargs):
-        monkeypatch.setattr(bluezone_wave_worker, 'lab_python', build)
-        raise RuntimeError('Compiler failed')
+    # Different sources can compile concurrently. Fail the first admitted tree regardless of worker order.
+    failed_bundle = deliveries[0]['bundle'].with_name('broken.bundle')
+    failed_bundle.write_bytes(b'broken source')
+    broken = dict(source=dict(deliveries[0]['source'], head_tree='f' * 40), bundle_sha256=sha256_file(failed_bundle))
+    deliveries[0].update(broken, bundle=failed_bundle)
+    handoff['deliveries'][0].update(broken)
 
-    monkeypatch.setattr(bluezone_wave_worker, 'lab_python', fail_first)
+    def fail_first(module, command, **kwargs):
+        if Path(command[1]).read_bytes() == b'broken source':
+            raise RuntimeError('Compiler failed')
+        return build(module, command, **kwargs)
+
+    monkeypatch.setattr(gui_wave_executor, 'lab_python', fail_first)
     handoff, board, contenders, receipt = dispatch_wave(*args)
     assert default_dispatcher().get_job(receipt['job_id']).state == 'completed'
     assert receipt['outcome'] == 'partial'
@@ -597,6 +653,55 @@ def test_staged_agent_report_recovers_without_repeating_measurements(wave, monke
     assert default_dispatcher().status()['active_leases'] == {}
 
 
+def test_staged_standard_report_with_legacy_receipt_cannot_publish_on_retry(wave, monkeypatch):
+    from types import SimpleNamespace
+
+    from jiuwenswarm.factory import bluezone_wave_dispatch
+    from jiuwenswarm.factory.lab_agent import LabAgent
+    from jiuwenswarm.factory.lab_http import RemoteError
+
+    args, calls = wave
+    root, _, _, deliveries, _ = args
+    benchmark = gui_wave_lab.benchmark
+    publish = LabAgent._publish_report
+    attempts = []
+
+    def legacy_benchmark(*params, **kwargs):
+        rows = benchmark(*params, **kwargs)
+        path = root / 'lab' / f"{deliveries[0]['id']}-tier1.json"
+        receipt = gui_wave_executor.read_object(path)
+        gui_wave_executor.write_json(path, {key: receipt[key] for key in ('results', 'samples')})
+        return rows
+
+    def unavailable(agent, request_id, body, files):
+        attempts.append(request_id)
+        raise RemoteError('Mailbox unavailable before report publication', status=503)
+
+    monkeypatch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(sleep=lambda _: None))
+    # Stage the envelope as the previous implementation would, then restart with provenance checks active.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(gui_wave_lab, 'benchmark', legacy_benchmark)
+        legacy.setattr(bluezone_wave_dispatch, '_check_pair_provenance', lambda *_: None)
+        legacy.setattr(LabAgent, '_publish_report', unavailable)
+        with pytest.raises(RuntimeError, match='report collection pending'):
+            dispatch_wave(*deepcopy(args))
+    mailbox = Mailbox(root / 'wave-lab' / 'mailbox')
+    rid, = mailbox.requests()
+    assert attempts == [rid] * 3 and mailbox.thread(rid)['state'] == 'running'
+    assert mailbox.latest(rid, 'report') is None
+
+    def record_retry(agent, request_id, body, files):
+        attempts.append(request_id)
+        return publish(agent, request_id, body, files)
+
+    monkeypatch.setattr(LabAgent, '_publish_report', record_retry)
+    with pytest.raises(RuntimeError, match='provenance'):
+        dispatch_wave(*deepcopy(args))
+    assert attempts == [rid] * 3 and mailbox.latest(rid, 'report') is None
+    assert calls.count('build') == 1 and len(calls) == 9
+    assert default_dispatcher().status()['active_leases'] == {}
+
+
 @pytest.fixture
 def published_outage(wave, server, monkeypatch, request):
     """Exhaust the runner's read budget after the Agent successfully posts its report."""
@@ -790,14 +895,14 @@ def test_paired_wave_and_both_registered_sparks_run_from_one_queue(wave, store, 
     dispatcher = default_dispatcher(spark_mailbox=api, factory_home=store.home)
     jobs = [enqueue(dispatcher, name, profile=SPARK, payload=spark[2]) for name in ('first', 'second', 'waiting')]
     building, release = Event(), Event()
-    build = bluezone_wave_worker.lab_python
+    build = gui_wave_executor.lab_python
 
     def hold_build(*params, **kwargs):
         building.set()
         assert release.wait(15)
         return build(*params, **kwargs)
 
-    monkeypatch.setattr(bluezone_wave_worker, 'lab_python', hold_build)
+    monkeypatch.setattr(gui_wave_executor, 'lab_python', hold_build)
     with ThreadPoolExecutor(max_workers=1) as pool:
         running = pool.submit(dispatch_wave, *args)
         try:
@@ -831,6 +936,7 @@ def test_release_window_failure_preserves_gate_reason(wave, monkeypatch):
     args, _ = wave
     handoff = args[-1]
     handoff['scope'] = {}
+    handoff['release_gate'] = {'m2_sha': 'c' * 40}
     args[3][0]['release_scope'] = {}
 
     def expired(*args, **kwargs):
@@ -838,7 +944,7 @@ def test_release_window_failure_preserves_gate_reason(wave, monkeypatch):
 
     monkeypatch.setattr(deployment, 'check_window', expired)
     with pytest.raises(contract.GateError, match='gpu_clearance_required'):
-        dispatch_wave(*args, release={'m2_sha': 'c' * 40})
+        dispatch_wave(*args, release=handoff['release_gate'])
     assert default_dispatcher().status()['active_leases'] == {}
 
 
@@ -850,12 +956,14 @@ def test_cockpit_checks_report_against_attempt_and_leaderboard(wave, monkeypatch
     attempt = 'attempt-' + 'c' * 32
     args[-1]['attempt_id'] = attempt
     handoff, board, _, receipt = dispatch_wave(*args)
-    spec = dict(target_profile=BLUEZONE, iteration=1, attempt_id=attempt)
+    spec = dict(target_profile=BLUEZONE, iteration=1, attempt_id=attempt, deliveries_per_run=1)
     campaign = dict(campaign_id=handoff['continuous_campaign_id'])
     request = dict(spec, **campaign, wave_id=root.name, parent=None)
     gui_wave_executor.write_json(root / 'wave-request.json', request)
-    result = dict(request, status='completed', winner=gui_wave_executor._winner(handoff, board),
-                  lab_dispatch=receipt, report_sha256=receipt['report_sha256'])
+    delivery, = handoff['deliveries']
+    winner = dict(gui_wave_executor._winner(handoff, board), runtime=delivery['runtime'],
+                  base_commit=delivery['source']['base_commit'], head_tree=delivery['source']['head_tree'])
+    result = dict(request, status='completed', winner=winner, lab_dispatch=receipt, report_sha256=receipt['report_sha256'])
     # Isolate Cockpit's subprocess boundary from scheduling. Return the real Agent receipt.
     command = (sys.executable, '-c', 'import pathlib,sys; pathlib.Path(sys.argv[-1]).write_text(sys.argv[1])',
                json.dumps(result))
@@ -866,7 +974,12 @@ def test_cockpit_checks_report_against_attempt_and_leaderboard(wave, monkeypatch
         gui_wave_executor.write_json(root / 'wave-result.json', dict(status='awaiting_lifecycle', wave_id=root.name))
         return executor.run(campaign, 1, spec, command)
 
-    assert run()['best_candidate_id'] == args[3][0]['id']
+    certified = run()
+    assert certified['best_candidate_id'] == args[3][0]['id']
+    assert certified['report_sha256'] == sha256_file(root / 'lab-report.json') == receipt['report_sha256']
+    wrong_arm = dict(result, winner=dict(winner, runtime={'launch': {'--batch-size': '8'}}))
+    with pytest.raises(ValueError, match='certified Lab launch'):
+        gui_wave_executor._dispatch_winner(handoff, board, wrong_arm)
     path = root / f'{root.name}-leaderboard.json'
     path.write_bytes(path.read_bytes() + b' ')
     with pytest.raises(ValueError, match='retained wave evidence'):

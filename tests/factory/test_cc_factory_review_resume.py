@@ -1,11 +1,12 @@
 """Lifecycle retry through the normal managed-wave and Planner entry points."""
-from contextlib import nullcontext
 import asyncio
 import json
 from pathlib import Path
 
 import pytest
 import yaml
+
+from test_cc_factory_publication import managed_wave_inputs  # noqa: F401 - shared fixture
 
 
 @pytest.mark.parametrize('legacy', [False, True])
@@ -25,10 +26,10 @@ def test_parked_wave_keeps_its_batch_size(tmp_path, legacy):
 
 
 @pytest.mark.parametrize('state', ['archive', 'rsi_repair'])
-@pytest.mark.usefixtures('wave_reviewer')
+@pytest.mark.usefixtures('managed_wave_inputs')
 def test_managed_exhaustion_resumes_the_original_plan(tmp_path, monkeypatch, state):
     from jiuwenswarm.ccv2.ccv2 import Host
-    from jiuwenswarm.factory import agent_runtime, ai_planner, cc_scorecard, gui_wave_executor as wave
+    from jiuwenswarm.factory import ai_planner, cc_scorecard, gui_wave_executor as wave
     from jiuwenswarm.factory import intent_compiler, plan_catalog, plan_select, requirements
     from jiuwenswarm.factory.store import Store
 
@@ -45,16 +46,6 @@ def test_managed_exhaustion_resumes_the_original_plan(tmp_path, monkeypatch, sta
     assert candidates
     repo_revision = requirements.engine_info(task_input)['revision']
     monkeypatch.setenv('FACTORY_BLUEZONE_ENGINE_REVISION', repo_revision)
-
-    fixture_profile = tmp_path / 'op-profile.json'
-    fixture_profile.write_text(json.dumps({'top_ops': [
-        {'op': 'MUL_MAT', 'shape': [1536, 1, 1, 1], 'gpu_us_per_token': 12.0},
-    ]}))
-    monkeypatch.setattr(agent_runtime, 'runtime_problems', lambda *a, **kw: [])
-    monkeypatch.setattr(wave, '_inputs', lambda _, *, spec: {'profile': fixture_profile})
-    monkeypatch.setattr(wave, '_gpu_ids', lambda: ['left', 'right'])
-    monkeypatch.setattr(wave, 'check_isolation', lambda: None)
-    monkeypatch.setattr(wave, 'gpu_locks', lambda _: nullcontext())
 
     async def no_model(*args, **kwargs):
         pytest.fail('A parked lifecycle must avoid Planner model and capability synthesis')

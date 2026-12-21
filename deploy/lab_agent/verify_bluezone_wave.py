@@ -19,6 +19,7 @@ from jiuwenswarm.factory import (
 )
 from jiuwenswarm.factory.lab_report_custody import read_received_report
 from jiuwenswarm.factory.redact import sanitize
+from jiuwenswarm.factory.release import digest_of
 from jiuwenswarm.factory.store import Store
 
 
@@ -110,17 +111,20 @@ def _verified_job(root, handoff, board):
     rid = receipt['request_id']
     with Store.open_readonly(root / 'wave-lab') as store:
         request = store.read(task, rid + ':request')['values']
+        package = json.loads(store.artifact_bytes(task, 'lab-package:' + receipt['package_id']))
         observed, message = read_received_report(store, task, rid, store.read(task, rid + ':report'))
         attached, = observed['report']['files']
         native = store.read_artifact(task, attached['artifact_id'])
     if (not observed['valid'] or observed['evidence_id'] != receipt['evidence_id']
             or request['idem_key'] != job.job_id or request['package_id'] != receipt['package_id']
+            or package['package_id'] != receipt['package_id'] or request.get('package_sha256') != digest_of(package)
             or observed['report_sha256'] != receipt['manager_report_sha256']
             or message['body']['package_id'] != receipt['package_id'] or message['body']['outcome'] != receipt['outcome']
             or attached['name'] != 'lab-report.json' or native['sha256'] != receipt['report_sha256']
             or message['files'][0]['sha256'] != receipt['report_sha256']):
         raise ValueError('Manager report differs from the dispatch receipt')
-    bluezone_wave_dispatch.verify_wave_report(root, handoff, board, job.campaign_id, receipt['report_sha256'])
+    bluezone_wave_dispatch.verify_wave_report(root, handoff, board, job.campaign_id, receipt['report_sha256'],
+                                             package=package)
     return job
 
 

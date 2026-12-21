@@ -12,6 +12,8 @@
   attempt without disturbing active workers or completed jobs.
 - AC3. Preserve Tier 1 and Tier 2 stock pairing, greedy parity, profiler and
   campaign gates. Reject mismatched identities and changed report bytes.
+  Check standard receipt provenance against the admitted executable and sealed
+  inputs before publication, publication retry and readback.
   A job without any paired candidate measurement fails with diagnostics.
 - AC4. Preserve managed screening and resident execution under the paired
   lease. Share identical builds, account for distinct launches and retain

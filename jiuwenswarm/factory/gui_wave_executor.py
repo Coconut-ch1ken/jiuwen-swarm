@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
-import fcntl
 import hashlib
 import json
 import math
@@ -28,7 +27,7 @@ from . import fresh_bluezone, gui_wave_attempts as attempts, reviewer_preflight,
 from . import lab_quality
 from .contract import atomic_json
 from .gui_wave_archives import stage_evidence
-from .gui_wave_isolation import GPU_UUID, GpuLeaseBusy, check_isolation, gpu_locks
+from .gui_wave_isolation import GPU_UUID, GpuLeaseBusy, check_isolation, gpu_locks, lab_python
 from .redact import sanitize
 from . import bluezone_screen
 
@@ -86,21 +85,19 @@ def _inputs(root, *, release=False, spec=None):
     if release:
         model_path = release_model()
         resolved_model_meta = None
-    elif isinstance(spec, dict) and any(spec.get(k) for k in ('model_id', 'pack_id', 'model_path', 'weight_quant')):
+    else:
+        spec = spec or {}
+        selection = {key: spec.get(key) for key in ('model_id', 'pack_id', 'model_path', 'weight_quant')}
+        if not any(selection.values()):
+            selection['model_path'] = os.environ.get('FACTORY_BLUEZONE_MODEL')
         model_path, resolved_model_meta = model_catalog.resolve_model_pack_path(
-            model_id=spec.get('model_id'),
-            pack_id=spec.get('pack_id'),
-            model_path=spec.get('model_path'),
-            weight_quant=spec.get('weight_quant'),
+            **selection,
             target_profile=spec.get('target_profile') or BLUEZONE,
             registry_path=model_catalog.default_registry_path([Path(root)]),
         )
-    else:
-        model_path = _configured_path(
-            'FACTORY_BLUEZONE_MODEL',
-            Path.home() / 'models/granite-4.0-h-tiny/granite-4.0-h-tiny-Q2_K.gguf',
-        )
-        resolved_model_meta = None
+        # The catalog's path-derived ID can include a filename quant. Only the header pins it.
+        if isinstance(resolved_model_meta, dict) and resolved_model_meta.get('model_id'):
+            resolved_model_meta['model_id'], _ = model_catalog._canonical_model_key(resolved_model_meta, '')
 
     paths = {
         'profile': _configured_path('FACTORY_BLUEZONE_OP_PROFILE', root / 'op_profile_sm89.json'),
@@ -119,20 +116,27 @@ def _inputs(root, *, release=False, spec=None):
     return paths
 
 
-def resolve_target_spec(target, ontology):
+def resolve_target_spec(target, ontology, *, model_id=None, quant=None):
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', target):
         raise ValueError('Invalid Factory target profile')
     configured = os.environ.get('FACTORY_TARGET_SPEC_ROOT')
     roots = [Path(configured).expanduser()] if configured else []
     roots.append(ontology / 'examples/specs')
-    for root in roots:
-        candidate = root / f'{target}.target.yaml'
-        if candidate.is_file():
-            spec = yaml.safe_load(candidate.read_text(encoding='utf-8'))
-            if (not isinstance(spec, dict) or spec.get('kind') != 'engine_spec'
-                    or spec.get('spec_level') != 'target' or spec.get('id') != target):
-                raise ValueError(f'Invalid target declaration in {candidate.name}')
-            return candidate.resolve()
+    preferred_names = []
+    family = str(model_id or '').lower().removeprefix('model/')
+    if target == BLUEZONE and re.fullmatch(r'[a-z0-9][a-z0-9._-]*', family):
+        name = f'{family}-on-{target}'
+        preferred_names.append((f'{name}.target.yaml', f'spec/{name}/target'))
+    preferred_names.append((f'{target}.target.yaml', target))
+    for filename, expected_id in preferred_names:
+        for root in roots:
+            candidate = root / filename
+            if candidate.is_file():
+                spec = yaml.safe_load(candidate.read_text(encoding='utf-8'))
+                if (not isinstance(spec, dict) or spec.get('kind') != 'engine_spec'
+                        or spec.get('spec_level') != 'target' or spec.get('id') != expected_id):
+                    raise ValueError(f'Invalid target declaration in {candidate.name}')
+                return candidate.resolve()
     raise ValueError(f'No ontology target declaration for {target}')
 
 
@@ -261,6 +265,10 @@ class WaveExecutor:
         return list(BUILTIN_WORKER)
 
     def run(self, campaign, iteration, spec, command):
+        if os.name == 'nt':
+            raise RuntimeError('Local Cockpit wave execution requires a POSIX lab host')
+        import fcntl
+
         wave = wave_id(campaign['campaign_id'], iteration)
         directory = self.root / wave
         self.root.mkdir(parents=True, exist_ok=True)
@@ -404,6 +412,9 @@ class WaveExecutor:
                     })
                     result['report_sha256'] = hashlib.sha256(report_path.read_bytes()).hexdigest()
                 write_json(directory / 'wave-result.json', result)
+            elif 'lab_dispatch' in result:
+                # The Agent has already published this report. Only certify the returned winner here.
+                winner = _dispatch_winner(handoff, board, result)
             else:
                 winner = _winner(handoff, board)
                 retained = result.get('winner') or {}
@@ -509,8 +520,61 @@ def _winner(handoff, board):
     return _ranked(handoff, board)[0]
 
 
+def _dispatch_winner(handoff, board, result):
+    """Tie the winning launch to the verified build, even when several arms share a binary."""
+    from .release import digest_of
+
+    winner = _winner(handoff, board)
+    delivery = next(row for row in handoff['deliveries'] if row['combo_id'] == winner['id'])
+    expected = dict(id=winner['id'], decode_tok_s=winner['decode_tok_s'], quant=delivery['quant'],
+                    runtime=delivery['runtime'], base_commit=delivery['source']['base_commit'],
+                    head_tree=delivery['source']['head_tree'])
+    retained = result.get('winner') or {}
+    if digest_of({key: retained.get(key) for key in expected}) != digest_of(expected):
+        raise ValueError('Worker winner does not match the certified Lab launch')
+    return winner
+
+
 def _speed(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _ensure_wave_cdr_report(directory, spec, shape, deliveries, board):
+    from . import cdr_pipeline
+
+    try:
+        report = read_object(directory / 'cdr-filter-report.json')
+    except (FileNotFoundError, ValueError):
+        report = {}
+    rows = report.get('matrix')
+    funnel = report.get('funnel')
+    matching_report = (
+        report.get('schema') == cdr_pipeline.CDR_REPORT_SCHEMA
+        and report.get('wave_id') == directory.name
+        and isinstance(funnel, dict)
+        and all(type(funnel.get(key)) is int for key in cdr_pipeline.FUNNEL_COUNTS)
+        and isinstance(rows, list)
+        and len(rows) == len(deliveries)
+        and all(isinstance(row, dict) and isinstance(row.get('combo_id'), str)
+                and isinstance(row.get('choices'), dict) for row in rows)
+        and {row['combo_id'] for row in rows} == {row['id'] for row in deliveries}
+    )
+    if not matching_report or any(not _speed(row.get('predicted_tok_s')) for row in rows):
+        fallback = cdr_pipeline.run_cdr_filter_pipeline(
+            deliveries, wave_id=directory.name, target_profile=spec['target_profile'],
+            deliveries_budget=spec['deliveries_per_run'], dimension_shape=shape,
+            pack=spec.get('prediction_pack') or {'quant_family': spec.get('weight_quant')},
+        )
+        if matching_report:
+            predictions = {row['combo_id']: row['predicted_tok_s'] for row in fallback['matrix']}
+            for row in rows:
+                if not _speed(row.get('predicted_tok_s')):
+                    row['predicted_tok_s'] = predictions[row['combo_id']]
+        else:
+            report = fallback
+    report = cdr_pipeline.attach_lab_effectiveness(report, board['results'])
+    cdr_pipeline.write_cdr_artifacts(directory, report)
+    return report
 
 
 def _source_quality_required(package):
@@ -911,7 +975,7 @@ async def _qualify_managed_profile(store, spec, source_task, report_id):
         await asyncio.sleep(max(0.05, min(0.5, wait[1] - time.time())))
 
 
-def _delivery_sources(store, task_id, nodes=None, *, scorecard=False, fast_screen=False):
+def _delivery_sources(store, task_id, nodes=None, *, scorecard=False):
     from . import lab_build, lab_manager, taskgraph
 
     task = store.get_task(task_id)
@@ -959,10 +1023,9 @@ def _delivery_sources(store, task_id, nodes=None, *, scorecard=False, fast_scree
                 source=source, bundle=path, bundle_sha256=artifact['sha256'],
                 package_id=package_id, node_id=node['node_id'], artifact_id=artifact_id,
                 custody_id=custody,
+                runtime=bluezone_screen.arm_runtime(selected[arm]),
                 gate_policy='quality_non_inferiority' if _source_quality_required(package) else 'bit_exact',
             )
-            if fast_screen:
-                row['runtime'] = bluezone_screen.arm_runtime(selected[arm])
             if scorecard:
                 row.update(arm=arm, task_id=task_id,
                            cc_scorecard_owner=_scorecard_owner(store, task, all_nodes, node))
@@ -1017,12 +1080,188 @@ def _retain_winner_source(directory, contender):
     return lab_build._git(destination, 'rev-parse', 'HEAD')
 
 
+def _verify_delivery_bundle(row, bundle):
+    from . import lab_build
+
+    if lab_build.sha256_file(bundle) != row['bundle_sha256']:
+        raise ValueError('Lab source bundle changed after batch admission')
+
+
+def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None, resident=False,
+                 shared_ccache=None, jobs=None):
+    """Only an admitted, identical source can share a staged read-only application."""
+    from . import lab_build
+
+    key = row['source']['base_commit'], row['source']['head_tree']
+    if mode == 'managed' and key in compiled:
+        owner, original = compiled[key]
+        build = dict(original)
+        if owner != row['id']:
+            build['reused_from'] = owner
+    else:
+        owner = row['id']
+        cache = builds / f'.{owner}'
+        cache.mkdir(mode=0o700)
+        parallel_args = [shared_ccache, jobs] if shared_ccache else []
+        snapshot = tempfile.TemporaryDirectory(dir=cache) if mode == 'managed' else nullcontext()
+        with snapshot as scratch:
+            bundle = row['bundle']
+            if scratch is not None:
+                bundle = Path(scratch) / 'source.bundle'
+                shutil.copyfile(row['bundle'], bundle)
+                _verify_delivery_bundle(row, bundle)
+            build = lab_python(
+                'jiuwenswarm.factory.gui_wave_lab',
+                ('build', bundle, warm_cache, cuda, *([mode] if mode else []), *parallel_args),
+                readonly=(bundle, cuda),
+                writable=(warm_cache, shared_ccache) if shared_ccache else (warm_cache,), timeout=7200,
+            )
+        built_app = Path(build['app']).resolve(strict=True)
+        if not built_app.is_relative_to(warm_cache.resolve()):
+            raise ValueError('Isolated build returned an invalid app directory')
+        staged_app = cache / 'app'
+        shutil.copytree(built_app, staged_app)
+        build['app'] = str(staged_app)
+        if resident and mode == 'managed':
+            from .bluezone_resident import stage_driver
+            if not re.fullmatch('[a-f0-9]{20}', build.get('slot', '')):
+                raise ValueError('Invalid resident build slot')
+            slot = (warm_cache / 'slots' / build['slot']).resolve(strict=True)
+            if slot != warm_cache.resolve() / 'slots' / build['slot']:
+                raise ValueError('Resident build slot outside isolated cache')
+            build['resident'] = stage_driver(slot, staged_app, cache / 'driver')
+    binary = (Path(build['app']) / 'llama-server').resolve(strict=True)
+    if not binary.is_relative_to(builds / f'.{owner}') or not binary.is_file():
+        raise ValueError('Isolated build returned an invalid executable path')
+    if lab_build.sha256_file(binary) != build['executable_sha256']:
+        raise ValueError('Isolated build executable differs from its receipt')
+    if (release or mode) and (build.get('status') != 'succeeded' or build.get('image_built') is not False
+                              or (build.get('base_commit'), build.get('head_tree')) != key):
+        raise ValueError('Native build does not match the admitted source')
+    if mode == 'managed':
+        compiled.setdefault(key, (owner, dict(build)))
+    return build, binary
+
+
+_MAX_CDR_CACHE_ENTRIES = 16
+
+
+def _prune_cdr_build_cache(cache_root, keep_names, *, max_entries=_MAX_CDR_CACHE_ENTRIES):
+    """Bound cross-wave .cdr-build-cache entries by evicting oldest inactive directories."""
+    if not cache_root.is_dir():
+        return
+    entries = []
+    for child in cache_root.iterdir():
+        if child.name in keep_names or child.name == 'ccache' or child.suffix == '.lock':
+            continue
+        if not child.is_dir():
+            continue
+        try:
+            entries.append((child.stat().st_mtime, child))
+        except OSError:
+            continue
+    overflow = len(entries) + len(keep_names) - max_entries
+    if overflow <= 0:
+        return
+    entries.sort(key=lambda item: item[0])
+    for _, stale in entries[:overflow]:
+        shutil.rmtree(stale, ignore_errors=True)
+        stale.with_suffix('.lock').unlink(missing_ok=True)
+
+
+def _prebuild_shared_sources(deliveries, builds, warm_cache, cuda, compiled, *, resident=False):
+    """Reuse Lab build receipts across waves and stage one app per source in this wave."""
+    from functools import partial
+    from . import cdr_fast_build, lab_build
+
+    owners = {}
+    for row in deliveries:
+        key = row['source']['base_commit'], row['source']['head_tree']
+        owners.setdefault(key, row)
+    if not owners:
+        return {}
+
+    cuda_signature = hashlib.sha256(
+        f"{cuda.resolve()}\0{lab_build.sha256_file(cuda / 'bin/nvcc')}".encode()
+    ).hexdigest()
+    cache_root = builds.parent.parent / '.cdr-build-cache' / cuda_signature
+    cache_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    ccache = cache_root / 'ccache'
+    ccache.mkdir(mode=0o700, exist_ok=True)
+    workers = min(2, len(owners), os.cpu_count() or 1)
+    jobs = min(14, (os.cpu_count() or 1) // workers)
+
+    def stage(row, cache):
+        # Hold the lock across receipt lookup, compilation, and the copy into this wave.
+        # The builder can write its own cache entry, while the lock lives outside that mount.
+        with lab_build._locked(cache.with_suffix('.lock')):
+            cache.mkdir(mode=0o700, exist_ok=True)
+            receipt, _ = _stage_build(row, builds, cache, cuda, 'managed', {},
+                                      resident=resident, shared_ccache=ccache, jobs=jobs)
+        return {'receipt': receipt}
+
+    sources = {}
+    keep_names = set()
+    for (base, tree), row in owners.items():
+        name = f'{tree}-{base}'
+        keep_names.add(name)
+        cache = cache_root / name
+        sources[row['id']] = partial(stage, row, cache)
+    results = cdr_fast_build.build_unique_sources_parallel(
+        sources, cache_root=cache_root, max_workers=workers,
+    )['builds']
+    errors = {}
+    for key, row in owners.items():
+        result = results[row['id']]
+        if result['ok']:
+            compiled[key] = row['id'], result['receipt']
+        else:
+            errors[key] = result['error']
+    _prune_cdr_build_cache(cache_root, keep_names)
+    return errors
+
+
+def _unique_launches(contenders):
+    """Keep the first equivalent launch and retain the other delivery IDs for audit."""
+    owners, unique, duplicates = {}, [], []
+    for candidate in contenders:
+        key = bluezone_screen.delivery_key(candidate)
+        if key in owners:
+            duplicates.append(dict(id=candidate['id'], status='duplicate_runtime', duplicate_of=owners[key],
+                                   stage1_ok=None, parity=None, gpu_results={}))
+        else:
+            owners[key] = candidate['id']
+            unique.append(candidate)
+    return unique, duplicates
+
+
 def scheduler_failure(batch_id, outcome):
     pause = outcome.get('paused') or {}
     classification = pause.get('failure_classification')
     reason = pause.get('reason') or outcome.get('stop_reason') or outcome['outcome']
     detail = f'{classification}: {reason}' if classification else reason
     return sanitize(f'Scheduler did not settle {batch_id}: {detail}')[:600]
+
+
+def _objective_model_display(spec, inputs, target_document=None) -> str:
+    """Derive a target-consistent model identifier for the compiled wave objective."""
+    subject_model = ''
+    if isinstance(target_document, dict):
+        subject = target_document.get('subject')
+        if isinstance(subject, dict):
+            subject_model = str(subject.get('model') or '').strip()
+        if not subject_model:
+            given = target_document.get('given')
+            if isinstance(given, dict):
+                subject_model = str(given.get('model') or '').strip()
+    model_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
+    meta_label = str(model_meta.get('label') or '').strip() if isinstance(model_meta, dict) else ''
+    meta_id = str(model_meta.get('model_id') or '').strip() if isinstance(model_meta, dict) else ''
+    spec_id = str(spec.get('model_id') or '').strip() if isinstance(spec, dict) else ''
+    raw = subject_model or meta_label or meta_id or spec_id
+    if not raw:
+        return 'Granite 4.0 H Tiny'
+    return raw.removeprefix('model/')
 
 
 async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None):
@@ -1034,6 +1273,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     from .profile_gaps import offer_releases, qualified_releases, route_campaign_profiles, source_in_tree
     from .store import Store, encoded
     from . import bluezone_wave_dispatch
+    from .gui_wave_lab import staged_quant
     from .variant_matrix import parse_dimension_shape
 
     directory = Path(directory).resolve()
@@ -1046,7 +1286,6 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         raise ValueError('Wave request differs from the managed directory identity')
     spec = dict(spec, iteration=iteration)
     release = spec.get('release_gate')
-    quant = 'Q2_K'
     if release:
         from . import telemetry
         from .release_gate.contract import MODEL, validate_wave_request, wave_scope, workload
@@ -1079,19 +1318,17 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     else:
         inputs = _inputs(directory.parent, release=True) if release else _inputs(directory.parent, spec=spec)
         model_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
-        if isinstance(model_meta, dict) and model_meta.get('quant') and model_meta['quant'] != 'unspecified':
-            quant = str(model_meta['quant'])
-        elif spec.get('weight_quant'):
-            quant = str(spec['weight_quant'])
+        if not release:
+            quant = staged_quant(inputs['model'])
     gpus = _gpu_ids()
     check_isolation()
-    if os.environ.get('FACTORY_GPU_LOCK_DIR'):
-        bluezone_wave_dispatch.preflight(directory, gpus)
     try:
         with gpu_locks(gpus):
             pass  # Check provisioning before invoking any model.
     except GpuLeaseBusy:
         pass  # The dispatcher waits for the complete pair after source custody.
+    if os.environ.get('FACTORY_GPU_LOCK_DIR'):
+        bluezone_wave_dispatch.preflight(directory, gpus)
     if measured:
         revision = fresh.identity['seed']['commit']
     else:
@@ -1108,11 +1345,6 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     managed = not (release or measured)
     fast_screen = managed and os.environ.get('FACTORY_BLUEZONE_FAST_SCREEN') == '1'
     resident = managed and os.environ.get('FACTORY_BLUEZONE_RESIDENT') == '1'
-    managed_runtime = fast_screen or resident
-    if managed_runtime:
-        from .release_gate.contract import MODEL
-        if lab_build.sha256_file(inputs['model']) == MODEL['sha256']:
-            quant = MODEL['quant']
     # Estimate two shared steps and two steps per lane. Proof concurrency is
     # a sizing heuristic. The actual generated graph must still pass TLC.
     batch_size = min((plan_ir.MAX_STEPS - 2) // 2, tla_check.MAX_PARALLEL)
@@ -1141,7 +1373,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             target_spec = prepare_ontology(ROOT / 'system-ontology', ontology)
     else:
         ontology = intent_compiler.ontology_root()
-        target_spec = resolve_target_spec(BLUEZONE, ontology)
+        resolved_mid = (model_meta.get('model_id') if isinstance(model_meta, dict) else None) or spec.get('model_id')
+        target_spec = resolve_target_spec(BLUEZONE, ontology, model_id=resolved_mid, quant=quant)
     enrollment_path = os.environ.get('FACTORY_CAMPAIGN_PROFILE_GAPS') if managed else None
     enrollment = read_object(Path(enrollment_path)) if enrollment_path else None
     if managed:
@@ -1217,8 +1450,9 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         'Use the measured paired stock and seed decode rates and latency in the task resource.' if measured
         else 'Inspect CUDA timings per token: ' + json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
     )
+    model_display = _objective_model_display(spec, inputs, target_document)
     objective = (
-        f"{spec['prompt']}\n\nOptimize Granite 4.0 H Tiny on bluezone-sm89. Keep {quant} and f16 KV. "
+        f"{spec['prompt']}\n\nOptimize {model_display} on bluezone-sm89. Keep {quant} and f16 KV. "
         "Produce distinct, guarded llama.cpp source changes with exact greedy parity. "
         f"{source_basis} "
         "Read the gui-cuda-op-profile task evidence and use the cuda-op-profile resource. "
@@ -1276,11 +1510,12 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 write_json(batch_path, batch)
             if retained is None:
                 on_stage('intent', intent_id)
+                target_id = str(target_document.get('id') or BLUEZONE)
                 grounding = {
                     'schema': 'intent.task-input/1',
                     'task_id': batch_id,
                     'intent': {'goal': goal, 'kind_hint': 'improve'},
-                    'anchors': {'target_spec': BLUEZONE, 'engine': {
+                    'anchors': {'target_spec': target_id, 'engine': {
                         'repository': fresh_bluezone.SOURCE_REPOSITORY, **({'revision': revision} if revision else {}),
                     }},
                     'execution_constraints': {'dimension_shape': shape},
@@ -1288,7 +1523,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 if measured:
                     grounding = fresh_bluezone.intent_input(batch_id, goal, fresh.identity, shape)
                 status = await intent_compiler.compile_intent(
-                    grounding, intent_dir, target=BLUEZONE, ontology_dir=ontology,
+                    grounding, intent_dir, target=target_id, ontology_dir=ontology,
                     docs=[{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}],
                     delivery_mode='source_only', delivery_count=delivery_count,
                     parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
@@ -1476,8 +1711,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 batch['scheduler_outcome'] = 'unsettled' if unsettled else outcome
                 write_json(batch_path, batch)
             else:
-                batch_deliveries = _delivery_sources(ctrl.store, task_id, scorecard=managed,
-                                                      fast_screen=managed_runtime)
+                batch_deliveries = _delivery_sources(ctrl.store, task_id, scorecard=managed)
         finally:
             ctrl.store.close()
         if len(batch_deliveries) > delivery_count:
@@ -1500,7 +1734,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 raise ValueError('Lab source bundle changed the pinned source revision')
             tree = row['source']['head_tree']
             # Managed arms cannot be compared until the staged source defaults are known.
-            if not measured and (managed_runtime or tree not in head_trees):
+            if not measured and (managed or tree not in head_trees):
                 head_trees.add(tree)
                 row.update(id=f"{directory.name}-{len(deliveries) + 1}", batch_id=batch_id)
                 if release:
@@ -1531,7 +1765,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
              'batch_id': row['batch_id'], 'bundle_sha256': row['bundle_sha256'],
              'executable_sha256': row.get('executable_sha256'), 'package_id': row['package_id'],
              'node_id': row['node_id'], 'gate_policy': row.get('gate_policy', 'bit_exact'),
-             **({'runtime': row['runtime'], 'arm': row['arm']} if managed_runtime else {}),
+             **({'runtime': row['runtime'], 'arm': row['arm']} if managed else {}),
              **({'release_scope': row['release_scope']} if release else {}),
              **({'cell': row['cell']} if measured else {})}
             for row in deliveries
@@ -1573,7 +1807,20 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         raise
     completion = dict(status='completed', wave_id=directory.name, intent_id=provenance[0]['intent_id'],
                       lab_dispatch=dispatch, report_sha256=dispatch['report_sha256'])
+    # Keep requested arms stable for dispatcher retries. Use effective settings for predictions.
+    if managed:
+        deliveries = [dict(row, runtime=arm['runtime'])
+                      for row, arm in zip(deliveries, handoff['deliveries'], strict=True)]
+    elif measured:
+        runtime_by_id = {c['id']: c['runtime'] for c in contenders}
+        for row in deliveries:
+            if row['id'] in runtime_by_id:
+                row['runtime'] = runtime_by_id[row['id']]
+    pack = dict(inputs.get('model_meta') or {}, quant_family=quant)
+    pack['size_gb'] = pack.get('size_gb') or inputs['model'].stat().st_size / (1024 ** 3)
+    prediction_spec = dict(spec, prediction_pack=pack)
     if release:
+        _ensure_wave_cdr_report(directory, prediction_spec, shape, deliveries, board)
         return completion
     if measured:
         if unsettled:
@@ -1593,14 +1840,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     source = contender['source']
     commit = await asyncio.to_thread(_retain_winner_source, directory, contender)
     write_json(directory / 'intent.json', {'objective': spec['prompt'], 'dimension_shape': shape})
-    try:
-        from . import cdr_pipeline
-        cdr_path = directory / 'cdr-filter-report.json'
-        if cdr_path.is_file():
-            updated_cdr = cdr_pipeline.attach_lab_effectiveness(read_object(cdr_path), board['results'])
-            cdr_pipeline.write_cdr_artifacts(directory, updated_cdr)
-    except Exception:
-        pass
+    _ensure_wave_cdr_report(directory, prediction_spec, shape, deliveries, board)
     if managed:
         _update_cc_scorecard(directory, spec, deliveries, board['results'],
                              certified=True, handoff=handoff, board=board)
@@ -1618,7 +1858,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     return {**completion, **({'kernel_profiles': refs} if refs else {}),
             'winner': {**({'kernel_profile': winner_ref} if winner_ref else {}),
                        **({'cell': winner['cell'], 'quant': quant} if measured else {}),
-                       **({'runtime': contender['runtime'], 'quant': quant} if managed_runtime else {}),
+                       **({'runtime': contender['runtime'], 'quant': quant} if managed else {}),
                        'id': winner['id'], 'decode_tok_s': winner['decode_tok_s'],
                        'base_commit': source['base_commit'], 'head_tree': source['head_tree'], 'commit': commit}}
 
@@ -1645,6 +1885,8 @@ def main():
         write_json(output, dict(identity, status='failed', finished_at=time.time(), release_error=exc.reason))
         return 1
     except Exception as exc:
+        import traceback
+        traceback.print_exc(file=sys.stderr)
         failure = attempts.failure_details(str(exc), stage=stage, exit_code=getattr(exc, 'returncode', None))
         if stage in ('planner', 'intent') and stage == failure['stage']:
             evidence = stage_evidence(output.parent)

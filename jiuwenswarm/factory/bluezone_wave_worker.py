@@ -1,11 +1,8 @@
 """Build admitted Bluezone sources and measure them under a paired Lab lease."""
 from pathlib import Path
-import re
-import shutil
 import subprocess
 
 from . import bluezone_resident, bluezone_runtime, bluezone_screen, fresh_bluezone, gui_wave_lab, lab_build
-from .gui_wave_isolation import lab_python
 from .redact import sanitize
 
 
@@ -18,57 +15,21 @@ def _deliveries(deliveries, handoff):
         yield row, delivery
 
 
-def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, resident=False):
-    """Only an admitted, identical source can share a staged read-only application."""
-    key = row['source']['base_commit'], row['source']['head_tree']
-    if mode == 'managed' and key in compiled:
-        owner, original = compiled[key]
-        build = dict(original, reused_from=owner)
+def is_managed(handoff):
+    # Standard, screened and resident waves all admit distinct runtime arms.
+    return handoff.get('fresh_inputs') is None and handoff.get('release_gate') is None
+
+
+def _verified_binary(builds, owner, row, build, *, resident):
+    if resident and 'tree_cache_hit' in build:
+        from .cdr_fast_build import cached_binary_path
+        base, tree = row['source']['base_commit'], row['source']['head_tree']
+        if not all(lab_build.COMMIT.fullmatch(sha) for sha in (base, tree)):
+            raise ValueError('Invalid resident source identity')
+        binary = cached_binary_path(builds / '.resident' / base, tree)
     else:
-        owner = row['id']
-        cache = builds / f'.{owner}'
-        cache.mkdir(mode=0o700)
-        build = lab_python(
-            'jiuwenswarm.factory.gui_wave_lab',
-            ('build', row['bundle'], warm_cache, cuda, *([mode] if mode else [])),
-            readonly=(row['bundle'], cuda), writable=(warm_cache,), timeout=7200,
-        )
-        built_app = Path(build['app']).resolve(strict=True)
-        if not built_app.is_relative_to(warm_cache.resolve()):
-            raise ValueError('Isolated build returned an invalid app directory')
-        staged_app = cache / 'app'
-        shutil.copytree(built_app, staged_app)
-        build['app'] = str(staged_app)
-        if resident and mode == 'managed':
-            if not re.fullmatch('[a-f0-9]{20}', build.get('slot', '')):
-                raise ValueError('Invalid resident build slot')
-            slot = (warm_cache / 'slots' / build['slot']).resolve(strict=True)
-            if slot != warm_cache.resolve() / 'slots' / build['slot']:
-                raise ValueError('Resident build slot outside isolated cache')
-            build['resident'] = bluezone_resident.stage_driver(slot, staged_app, cache / 'driver')
-    binary = _verified_binary(builds, owner, row, build)
-    if mode == 'managed':
-        compiled.setdefault(key, (owner, dict(build)))
-    return build, binary
-
-
-def _unique_launches(contenders):
-    """Keep the first equivalent launch and retain the other delivery IDs for audit."""
-    owners, unique, duplicates = {}, [], []
-    for candidate in contenders:
-        key = bluezone_screen.delivery_key(candidate)
-        if key in owners:
-            duplicates.append(dict(id=candidate['id'], status='duplicate_runtime', duplicate_of=owners[key],
-                                   stage1_ok=None, parity=None, gpu_results={}))
-        else:
-            owners[key] = candidate['id']
-            unique.append(candidate)
-    return unique, duplicates
-
-
-def _verified_binary(builds, owner, row, build):
-    app = builds / f".{owner}" / 'app'
-    binary = app / 'llama-server'
+        binary = builds / f".{owner}" / 'app' / 'llama-server'
+    app = binary.parent
     if Path(build['app']) != app or binary.resolve(strict=True) != binary or not binary.is_file():
         raise ValueError('Isolated build returned an invalid executable path')
     if lab_build.sha256_file(binary) != build['executable_sha256']:
@@ -104,12 +65,12 @@ def _bind_receipt(row, candidate, build_path):
 
 def restore_contenders(directory, deliveries, handoff):
     """Reopen staged builds for profiling and winner retention, including after replay."""
-    from .gui_wave_executor import read_object
+    from .gui_wave_executor import _unique_launches, read_object
 
     contenders = []
     builds = directory / 'builds'
     resident = handoff.get('resident', False)
-    managed = handoff.get('fast_screen', False) or resident
+    managed = is_managed(handoff)
     sources = {}
     for row, delivery in _deliveries(deliveries, handoff):
         key = row['source']['base_commit'], row['source']['head_tree']
@@ -134,7 +95,7 @@ def restore_contenders(directory, deliveries, handoff):
         if owner != row['id'] and (not managed or sources.get(owner) != key):
             raise ValueError('Staged application belongs to a different source')
         sources[row['id']] = key
-        binary = _verified_binary(builds, owner, row, build)
+        binary = _verified_binary(builds, owner, row, build, resident=resident)
         if managed and (build['runtime'] != delivery['runtime'] or build.get('resident') != delivery.get('resident')):
             raise ValueError('Bluezone runtime differs from the wave handoff')
         candidate = _contender(row, build, binary, managed=managed, resident=resident)
@@ -145,13 +106,16 @@ def restore_contenders(directory, deliveries, handoff):
 
 def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fresh=None):
     """Run one native wave synchronously inside the dispatcher's GPU lock context."""
-    from .gui_wave_executor import BLUEZONE, read_object, write_json
+    from .gui_wave_executor import (
+        BLUEZONE, _prebuild_shared_sources, _stage_build, _unique_launches, _verify_delivery_bundle,
+        read_object, write_json,
+    )
 
     measured = fresh is not None
     fast_screen = handoff.get('fast_screen', False)
     resident = handoff.get('resident', False)
-    managed = fast_screen or resident
-    if managed and (measured or release is not None):
+    managed = is_managed(handoff)
+    if (fast_screen or resident) and not managed:
         raise ValueError('Managed runtime options cannot be used for fresh or release qualification')
     mode = 'fresh' if measured else 'managed' if managed else None
     compiled = {}
@@ -163,7 +127,14 @@ def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fr
     builds.mkdir()
     warm_cache = builds / '.warm-cache'
     warm_cache.mkdir(mode=0o700)
-    for row, delivery in _deliveries(deliveries, handoff):
+    prebuild_errors = {}
+    admitted = list(_deliveries(deliveries, handoff))
+    if managed:
+        for row, _ in admitted:
+            _verify_delivery_bundle(row, row['bundle'])
+        prebuild_errors = _prebuild_shared_sources(
+            deliveries, builds, warm_cache, cuda, compiled, resident=resident)
+    for row, delivery in admitted:
         build_path = builds / f"{row['id']}.json"
         if measured:
             tree = row['source']['head_tree']
@@ -174,16 +145,19 @@ def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fr
                 failures.append(failure)
                 continue
             head_trees.add(tree)
-        if lab_build.sha256_file(row['bundle']) != row['bundle_sha256']:
-            raise ValueError('Lab source bundle changed after batch admission')
+        _verify_delivery_bundle(row, row['bundle'])
         try:
-            build, binary = _stage_build(row, builds, warm_cache, cuda, mode, compiled, resident=resident)
-            if managed:
-                build['runtime'] = bluezone_screen.merged_runtime(build.get('runtime', {}), delivery['runtime'])
+            key = row['source']['base_commit'], row['source']['head_tree']
+            if key in prebuild_errors:
+                raise RuntimeError(prebuild_errors[key])
+            build, binary = _stage_build(row, builds, warm_cache, cuda, mode, compiled,
+                                         release=release, resident=resident)
             if measured:
                 build.setdefault('runtime', fresh['seed_runtime'])
                 build['cell'] = row['cell']
                 build['delivery'] = row['measurement_delivery']
+            if managed or row.get('runtime'):
+                build['runtime'] = bluezone_screen.merged_runtime(build.get('runtime', {}), row['runtime'])
             candidate = _contender(row, build, binary, managed=managed, resident=resident)
         except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             failure = {'id': row['id'], 'status': 'build_failed', 'stage1_ok': False, 'parity': False,

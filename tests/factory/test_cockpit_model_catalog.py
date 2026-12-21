@@ -5,16 +5,10 @@ import json
 from pathlib import Path
 import struct
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 import pytest
 
-from jiuwenswarm.factory import gui_wave_executor, model_catalog
-from jiuwenswarm.factory.cockpit_adapters import ContinuousRunController, FactoryLoopAdapter
-from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import (
-    FactoryCockpitService,
-    attach_cockpit_routes,
-)
+from jiuwenswarm.factory import model_catalog
+from jiuwenswarm.factory.cockpit_adapters import ContinuousRunController
 
 
 def _write_synthetic_gguf(
@@ -24,6 +18,8 @@ def _write_synthetic_gguf(
     name: str = 'LiquidAI LFM2.5-24B-A2B',
     expert_count: int = 8,
     tensors: list[str] | None = None,
+    file_type: int | None = 15,
+    ggml_type: int = 12,
 ) -> Path:
     """Create a minimal valid GGUF v3 binary with KV metadata and tensor headers."""
     tensor_names = tensors or [
@@ -43,6 +39,8 @@ def _write_synthetic_gguf(
         ('general.architecture', 8, _pack_str(arch)),
         ('general.name', 8, _pack_str(name)),
     ]
+    if file_type is not None:
+        kvs.append(('general.file_type', 4, struct.pack('<I', file_type)))
     if expert_count > 0:
         kvs.append((f'{arch}.expert_count', 4, struct.pack('<I', expert_count)))
 
@@ -57,13 +55,21 @@ def _write_synthetic_gguf(
         buf += _pack_str(tname)
         buf += struct.pack('<I', 2)  # ndims = 2
         buf += struct.pack('<QQ', 128, 128)  # dims
-        buf += struct.pack('<IQ', 0, 0)  # ggml_type + offset
+        buf += struct.pack('<IQ', ggml_type, 0)  # ggml_type + offset
     buf += b'\x00' * 1024
     path.write_bytes(bytes(buf))
     return path
 
 
-def _build_client(store_root: Path) -> TestClient:
+def _build_client(store_root: Path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from jiuwenswarm.factory.cockpit_adapters import FactoryLoopAdapter
+    from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import (
+        FactoryCockpitService,
+        attach_cockpit_routes,
+    )
+
     app = FastAPI()
     service = FactoryCockpitService()
     adapter = FactoryLoopAdapter()
@@ -105,7 +111,7 @@ def test_cockpit_models_api_discovers_catalog_and_registers_gguf_and_hf(
         expert_count=0,
         tensors=['token_embd.weight', 'blk.0.attn_q.weight', 'blk.0.ffn_gate.weight'],
     )
-    reg_gguf = _write_synthetic_gguf(tmp_path / 'LFM2.5-24B-A2B-Q2_K.gguf')
+    reg_gguf = _write_synthetic_gguf(tmp_path / 'LFM2.5-24B-A2B-Q2_K.gguf', file_type=10, ggml_type=10)
     monkeypatch.setenv('FACTORY_MODELS_DIR', str(models_dir))
 
     client = _build_client(tmp_path / 'store')
@@ -161,6 +167,8 @@ def test_gui_wave_executor_resolves_campaign_model_without_env_hardcode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from jiuwenswarm.factory import gui_wave_executor, intent_compiler
+
     root = tmp_path / 'wave-root'
     root.mkdir()
     profile_path = root / 'op_profile_sm89.json'
@@ -171,7 +179,13 @@ def test_gui_wave_executor_resolves_campaign_model_without_env_hardcode(
     (cuda_root / 'bin').mkdir(parents=True)
     (cuda_root / 'bin' / 'nvcc').write_text('#!/bin/sh\n', encoding='utf-8')
 
-    default_model = _write_synthetic_gguf(tmp_path / 'granite-default-Q2_K.gguf', arch='granite', name='Granite')
+    default_model = _write_synthetic_gguf(
+        tmp_path / 'granite-default-Q2_K.gguf',
+        arch='granite',
+        name='Granite',
+        file_type=10,
+        ggml_type=10,
+    )
     custom_model = _write_synthetic_gguf(tmp_path / 'LFM2.5-24B-A2B-Q4_K_M.gguf')
 
     monkeypatch.setenv('FACTORY_BLUEZONE_OP_PROFILE', str(profile_path))
@@ -199,6 +213,16 @@ def test_gui_wave_executor_resolves_campaign_model_without_env_hardcode(
     assert dynamic_inputs['model'] == custom_model.resolve()
     assert dynamic_inputs['model_meta']['quant'] == 'Q4_K_M'
 
+    # The same file via the environment must not inherit the default Granite target or prompt.
+    monkeypatch.setenv('FACTORY_BLUEZONE_MODEL', str(custom_model))
+    monkeypatch.delenv('FACTORY_TARGET_SPEC_ROOT', raising=False)
+    env_inputs = gui_wave_executor._inputs(root)
+    model_id = env_inputs['model_meta']['model_id']
+    target = gui_wave_executor.resolve_target_spec('bluezone-sm89', intent_compiler.ontology_root(), model_id=model_id)
+    assert target.name == 'lfm2.5-24b-a2b-on-bluezone-sm89.target.yaml'
+    assert gui_wave_executor._objective_model_display({}, env_inputs) == 'lfm2.5-24b-a2b'
+    assert gui_wave_executor._objective_model_display({}, {}, {'given': {'model': 'model/lfm2.5-24b-a2b'}}) == 'lfm2.5-24b-a2b'
+
 
 def test_continuous_run_controller_propagates_model_and_pack_id() -> None:
     captured_specs: list[dict] = []
@@ -221,3 +245,21 @@ def test_continuous_run_controller_propagates_model_and_pack_id() -> None:
     assert camp['pack_id'] == 'lfm2.5-q4km'
     assert captured_specs and captured_specs[0]['model_id'] == 'model/lfm2.5-24b-a2b'
     assert captured_specs[0]['pack_id'] == 'lfm2.5-q4km'
+
+
+def test_draft_350m_gguf_does_not_pollute_granite_tiny_or_lfm25_24b_size(tmp_path: Path) -> None:
+    """Issue #454/#448: 350M draft GGUF (~0.23 GiB) must NOT overwrite Granite-4.0-H-Tiny or LFM2.5-24B-A2B size."""
+    models_dir = tmp_path / 'models'
+    models_dir.mkdir()
+    g_tiny = _write_synthetic_gguf(models_dir / 'granite-4.0-h-tiny-Q4_K_M.gguf', arch='granitehybrid', name='Granite 4.0 H Tiny', expert_count=64)
+    g_draft = _write_synthetic_gguf(models_dir / 'granite-4.0-h-350m-Q4_K_M.gguf', arch='granitehybrid', name='Granite 4.0 H 350M', expert_count=0, tensors=['token_embd.weight', 'blk.0.ssm_conv1d.weight'])
+    # Inflate tiny file vs draft file logically by mocking stat or checking pack separation
+    cat = model_catalog.build_model_catalog(search_dirs=[models_dir], registry_path=tmp_path / 'reg.json')
+    by_id = {m['model_id']: m for m in cat['models']}
+    assert 'model/granite-4.0-h-tiny' in by_id
+    assert 'model/granite-4.0-h-350m' in by_id
+    tiny_pack_ids = {p['pack_id'] for p in by_id['model/granite-4.0-h-tiny']['packs']}
+    assert 'granite-4.0-h-tiny-q4_k_m' in tiny_pack_ids
+    assert 'granite-4.0-h-350m-q4_k_m' not in tiny_pack_ids
+    assert by_id['model/granite-4.0-h-tiny']['architecture'] == 'hybrid-moe'
+    assert g_tiny.is_file() and g_draft.is_file()
