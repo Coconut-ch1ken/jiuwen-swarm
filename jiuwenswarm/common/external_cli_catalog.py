@@ -18,7 +18,11 @@ import os
 import threading
 from typing import Any
 
-from jiuwenswarm.common.config import get_config, update_external_cli_builtin_models_in_config
+try:
+    from jiuwenswarm.common.config import get_config, update_external_cli_builtin_models_in_config
+except ModuleNotFoundError:  # pragma: no cover - minimal factory-only env without portalocker
+    get_config = None  # type: ignore[assignment]
+    update_external_cli_builtin_models_in_config = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +152,14 @@ def refresh_external_cli_builtin_models(timeout_s: float = DEFAULT_PROBE_TIMEOUT
     Returns:
         The drift warnings, empty when every catalog already matched.
     """
+    global get_config, update_external_cli_builtin_models_in_config
+    if get_config is None or update_external_cli_builtin_models_in_config is None:
+        from jiuwenswarm.common.config import (
+            get_config as _get_config,
+            update_external_cli_builtin_models_in_config as _update_catalog,
+        )
+        get_config = _get_config
+        update_external_cli_builtin_models_in_config = _update_catalog
     team = get_config().get("modes", {}).get("team", {}).get("jiuwen_team", {})
     entries = team.get("external_cli_agents")
     if not isinstance(entries, list):
