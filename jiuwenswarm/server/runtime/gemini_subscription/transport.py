@@ -21,10 +21,20 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import signal
+import stat
 import subprocess
 import tempfile
-from urllib.parse import urlsplit
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 
 DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
@@ -33,11 +43,17 @@ DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
     'gemini-3.8-flash',
     'gemini-3.5-flash',
     'gemini-3-flash-preview',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
     'auto-gemini-3',
     'gemini-2.5-pro',
-    'gemini-2.5-flash',
 )
 GEMINI_AUTH_HOSTS: frozenset[str] = frozenset({'accounts.google.com', 'oauth2.googleapis.com'})
+MAX_AUTH_URL_LENGTH = 2048
+_MODEL_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z', re.ASCII)
+_ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07')
+_UNTRUSTED_BIN_ROOTS: tuple[Path, ...] = (Path('/tmp'), Path('/var/tmp'), Path('/dev/shm'))
+_OAUTH_LOCK_TIMEOUT_S = 5.0
 
 _EXCLUDED_BUILTIN_TOOLS: tuple[str, ...] = (
     'run_shell_command',
@@ -84,6 +100,9 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset({
     'http_proxy',
     'https_proxy',
     'no_proxy',
+})
+
+_VERTEX_ENV_KEYS: frozenset[str] = frozenset({
     'GOOGLE_CLOUD_PROJECT',
     'GOOGLE_CLOUD_LOCATION',
     'GOOGLE_APPLICATION_CREDENTIALS',
@@ -91,7 +110,6 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset({
 })
 
 _URL_RE = re.compile(r'https://[^\s"\'<>)\]]+')
-_ANSI_RE = re.compile(r'\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07')
 
 
 class GeminiCliError(RuntimeError):
@@ -103,19 +121,152 @@ class GeminiCliError(RuntimeError):
         self.diagnostic_class = diagnostic_class
 
 
+def oauth_enabled() -> bool:
+    """Default-off gate for Gemini CLI Google OAuth flows."""
+    return (os.environ.get('FACTORY_GEMINI_ALLOW_OAUTH') or '').strip().lower() in {'1', 'true'}
+
+
+def validate_model_id(model: object) -> str:
+    """Validate a model identifier before passing it to CLI argv or routing config."""
+    if not isinstance(model, str) or not _MODEL_ID_RE.fullmatch(model):
+        raise ValueError('Invalid model identifier.')
+    return model
+
+
+def ensure_private_dir(path: Path, mode: int = 0o700) -> Path:
+    """Create a private directory (rejecting symlinks) and enforce mode ignoring umask."""
+    if path.is_symlink():
+        raise GeminiCliError('UNSAFE_PATH', diagnostic_class='symlink_rejected')
+    path.mkdir(parents=True, exist_ok=True, mode=mode)
+    if path.is_symlink():
+        raise GeminiCliError('UNSAFE_PATH', diagnostic_class='symlink_rejected')
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+    return path
+
+
+def write_private_file_atomic(
+    target: Path,
+    content: bytes | str,
+    *,
+    file_mode: int = 0o600,
+    dir_mode: int = 0o700,
+) -> Path:
+    """Atomically write a private file via O_CREAT|O_EXCL, 0600 mode, 0700 parent, rejecting symlinks."""
+    if target.is_symlink():
+        raise GeminiCliError('UNSAFE_PATH', diagnostic_class='symlink_rejected')
+    ensure_private_dir(target.parent, mode=dir_mode)
+    if target.is_symlink():
+        raise GeminiCliError('UNSAFE_PATH', diagnostic_class='symlink_rejected')
+    raw = content.encode('utf-8') if isinstance(content, str) else content
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, 'O_NOFOLLOW'):
+        flags |= os.O_NOFOLLOW
+    tmp_path: Path | None = None
+    fd: int | None = None
+    for _ in range(16):
+        candidate = target.parent / f'.{target.name}.{secrets.token_hex(8)}.tmp'
+        try:
+            fd = os.open(str(candidate), flags, file_mode)
+            tmp_path = candidate
+            break
+        except FileExistsError:
+            continue
+    if tmp_path is None or fd is None:
+        raise OSError('Could not allocate unique temporary filename.')
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.chmod(tmp_path, file_mode)
+        except OSError:
+            pass
+        if target.is_symlink():
+            raise GeminiCliError('UNSAFE_PATH', diagnostic_class='symlink_rejected')
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return target
+
+
+def terminate_process_group(proc: subprocess.Popen | asyncio.subprocess.Process | None) -> None:
+    """Kill a spawned process and its process group cleanly so relaunch children exit."""
+    if proc is None:
+        return
+    if os.name == 'posix':
+        pid = getattr(proc, 'pid', None)
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+                return
+            except ProcessLookupError:
+                return
+            except (PermissionError, OSError):
+                pass
+    try:
+        proc.kill()
+    except (ProcessLookupError, OSError):
+        pass
+
+
+def safe_oauth_url(
+    url: object,
+    allowed_hosts: frozenset[str],
+    *,
+    path_prefixes: dict[str, str] | None = None,
+) -> str | None:
+    """Allow only bounded HTTPS OAuth URLs on an exact host allowlist."""
+    if not isinstance(url, str):
+        return None
+    stripped = url.strip()
+    if not stripped or len(stripped) > MAX_AUTH_URL_LENGTH:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch == '\\' for ch in stripped):
+        return None
+    parsed = urlsplit(stripped)
+    host = (parsed.hostname or '').lower()
+    if parsed.scheme != 'https' or host not in allowed_hosts:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.port not in (None, 443):
+        return None
+    if path_prefixes and host in path_prefixes:
+        if not parsed.path.startswith(path_prefixes[host]):
+            return None
+    if '/../' in parsed.path or parsed.path.endswith('/..'):
+        return None
+    if parsed.query:
+        for key, vals in parse_qs(parsed.query, keep_blank_values=False).items():
+            if key.lower() in {'redirect_uri', 'continue', 'next', 'url', 'return_to'}:
+                for val in vals:
+                    low = val.strip().lower()
+                    if low.startswith(('javascript:', 'data:', 'vbscript:', 'file:')):
+                        return None
+    return stripped
+
+
 def safe_gemini_auth_url(url: object) -> str | None:
-    """Allow only HTTPS OAuth URLs on official Google authentication hosts."""
-    if not isinstance(url, str) or not url:
-        return None
-    parsed = urlsplit(url.strip())
-    if parsed.scheme != 'https' or (parsed.hostname or '').lower() not in GEMINI_AUTH_HOSTS:
-        return None
-    return url.strip()
+    """Allow only bounded HTTPS OAuth URLs on official Google authentication hosts."""
+    return safe_oauth_url(
+        url,
+        GEMINI_AUTH_HOSTS,
+        path_prefixes={'accounts.google.com': '/o/oauth2/'},
+    )
 
 
 def extract_safe_auth_url(text: str) -> str | None:
-    """Scan CLI output (including PTY streams with ANSI escapes) for a Google OAuth URL."""
-    cleaned_text = _ANSI_RE.sub('', text or '')
+    """Scan CLI output for an official Google OAuth authorization URL."""
+    cleaned_text = _ANSI_ESCAPE_RE.sub('', text or '')
     for match in _URL_RE.findall(cleaned_text):
         cleaned = match.rstrip('.,;:')
         url = safe_gemini_auth_url(cleaned)
@@ -124,11 +275,36 @@ def extract_safe_auth_url(text: str) -> str | None:
     return None
 
 
+def _is_safe_executable(path: Path, *, reject_temp_dirs: bool) -> bool:
+    try:
+        resolved = path.resolve(strict=True)
+        st = resolved.stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
+        return False
+    # Reject world-writable executables (and group-writable unless owned by caller's primary group).
+    if st.st_mode & stat.S_IWOTH:
+        return False
+    if (st.st_mode & stat.S_IWGRP) and hasattr(os, 'getgid') and st.st_gid != os.getgid():
+        return False
+    if reject_temp_dirs:
+        for root in _UNTRUSTED_BIN_ROOTS:
+            try:
+                resolved.relative_to(root.resolve())
+                return False
+            except ValueError:
+                pass
+    return True
+
+
 def find_gemini_binary(explicit: str | None = None) -> str | None:
     """Locate the installed ``gemini`` CLI binary without executing it."""
+    if explicit is not None and explicit.strip():
+        path = Path(explicit.strip()).expanduser()
+        return str(path) if _is_safe_executable(path, reject_temp_dirs=False) else None
     candidates: list[str] = []
     for raw in (
-        explicit,
         os.environ.get('FACTORY_GEMINI_BIN'),
         os.environ.get('GEMINI_CLI_BIN'),
     ):
@@ -148,15 +324,14 @@ def find_gemini_binary(explicit: str | None = None) -> str | None:
 
     for item in candidates:
         path = Path(item).expanduser()
-        if path.is_file() and os.access(path, os.X_OK):
+        if _is_safe_executable(path, reject_temp_dirs=True):
             return str(path)
     return None
 
 
 def write_text_only_settings(gemini_home: Path, *, auth_type: str = 'oauth-personal') -> Path:
     """Write a locked-down ``.gemini/settings.json`` disabling all native tools & MCP."""
-    cfg_dir = gemini_home / '.gemini'
-    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cfg_dir = ensure_private_dir(gemini_home / '.gemini', mode=0o700)
     settings_path = cfg_dir / 'settings.json'
     payload = {
         'coreTools': [],
@@ -181,14 +356,12 @@ def write_text_only_settings(gemini_home: Path, *, auth_type: str = 'oauth-perso
             'usageStatisticsEnabled': False,
         },
     }
-    tmp = settings_path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(payload, indent=2), encoding='utf-8')
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    tmp.replace(settings_path)
-    return settings_path
+    return write_private_file_atomic(
+        settings_path,
+        json.dumps(payload, indent=2),
+        file_mode=0o600,
+        dir_mode=0o700,
+    )
 
 
 def child_environment(
@@ -198,20 +371,29 @@ def child_environment(
     system_md_path: Path | None = None,
     no_browser: bool = True,
     interactive_login: bool = False,
+    allow_vertex: bool = False,
     source=None,
 ) -> dict[str, str]:
     """Build a minimal, credential-isolated environment for a Gemini CLI child process."""
     src = os.environ if source is None else source
-    env = {k: v for k, v in src.items() if k in _ALLOWED_ENV_KEYS or k.upper() in _ALLOWED_ENV_KEYS}
+    allowed = _ALLOWED_ENV_KEYS | _VERTEX_ENV_KEYS if allow_vertex else _ALLOWED_ENV_KEYS
+    env: dict[str, str] = {}
+    for k, v in src.items():
+        ku = k.upper()
+        if not allow_vertex and (ku.startswith('GOOGLE_CLOUD_') or ku in _VERTEX_ENV_KEYS):
+            continue
+        if k in allowed or ku in allowed:
+            env[k] = v
     resolved_home = str(gemini_home.resolve())
     env['HOME'] = resolved_home
     env['USERPROFILE'] = resolved_home
     env['GEMINI_CLI_HOME'] = resolved_home
     env['GEMINI_FORCE_FILE_STORAGE'] = 'true'
-    env['XDG_CONFIG_HOME'] = str((gemini_home / '.config').resolve())
+    env['XDG_CONFIG_HOME'] = resolved_home
     env['NO_COLOR'] = '1'
     env['TERM'] = 'xterm-256color' if interactive_login else 'dumb'
     env['NODE_OPTIONS'] = ''
+    env['GEMINI_CLI_NO_RELAUNCH'] = 'true'
     if no_browser:
         env['NO_BROWSER'] = 'true'
     if api_key:
@@ -376,6 +558,7 @@ class GeminiCliTransport:
     def __init__(self, gemini_home: Path, *, binary: str | None = None):
         self.gemini_home = gemini_home.resolve()
         self._explicit_binary = binary
+        self._oauth_sync_lock = threading.Lock()
 
     def binary_path(self) -> str | None:
         return find_gemini_binary(self._explicit_binary)
@@ -386,14 +569,20 @@ class GeminiCliTransport:
             return {'installed': False, 'binary_path': None, 'version': None}
         ver: str | None = None
         try:
-            proc = subprocess.run(
-                [binary, '--version'],
-                capture_output=True,
-                text=True,
-                timeout=4,
-                check=False,
-                env=child_environment(self.gemini_home),
-            )
+            with tempfile.TemporaryDirectory(prefix='jiuwen-gemini-ver-') as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                try:
+                    os.chmod(tmp_path, 0o700)
+                except OSError:
+                    pass
+                proc = subprocess.run(
+                    [binary, '--version'],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                    check=False,
+                    env=child_environment(tmp_path),
+                )
             line = (proc.stdout or proc.stderr or '').strip().splitlines()
             if line:
                 ver = line[0].strip()[:64]
@@ -402,8 +591,81 @@ class GeminiCliTransport:
         return {'installed': True, 'binary_path': binary, 'version': ver}
 
     def ensure_settings(self, *, auth_type: str = 'oauth-personal') -> Path:
-        self.gemini_home.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.gemini_home, mode=0o700)
         return write_text_only_settings(self.gemini_home, auth_type=auth_type)
+
+    def _copy_oauth_creds_to_run_dir(self, run_dir: Path) -> bytes | None:
+        src_dir = self.gemini_home / '.gemini'
+        src_creds = src_dir / 'oauth_creds.json'
+        if src_creds.is_symlink() or not src_creds.is_file():
+            return None
+        try:
+            initial_bytes = src_creds.read_bytes()
+        except OSError:
+            return None
+        write_private_file_atomic(
+            run_dir / '.gemini' / 'oauth_creds.json',
+            initial_bytes,
+            file_mode=0o600,
+            dir_mode=0o700,
+        )
+        return initial_bytes
+
+    def _sync_oauth_creds_back(self, run_dir: Path, initial_bytes: bytes | None) -> None:
+        turn_creds = run_dir / '.gemini' / 'oauth_creds.json'
+        if turn_creds.is_symlink() or not turn_creds.is_file():
+            return
+        try:
+            updated = turn_creds.read_bytes()
+        except OSError:
+            return
+        if not updated or updated == initial_bytes:
+            return
+        try:
+            parsed = json.loads(updated.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError):
+            return
+        if not isinstance(parsed, dict) or not (parsed.get('refresh_token') or parsed.get('access_token')):
+            return
+        cfg_dir = ensure_private_dir(self.gemini_home / '.gemini', mode=0o700)
+        target = cfg_dir / 'oauth_creds.json'
+        lock_path = cfg_dir / '.oauth_creds.lock'
+        with self._oauth_sync_lock:
+            if lock_path.is_symlink():
+                raise GeminiCliError('UNSAFE_PATH', diagnostic_class='symlink_rejected')
+            if fcntl is not None:
+                flags = os.O_RDWR | os.O_CREAT
+                if hasattr(os, 'O_NOFOLLOW'):
+                    flags |= os.O_NOFOLLOW
+                fd = os.open(str(lock_path), flags, 0o600)
+                try:
+                    if hasattr(os, 'fchmod'):
+                        try:
+                            os.fchmod(fd, 0o600)
+                        except OSError:
+                            pass
+                    deadline = time.monotonic() + _OAUTH_LOCK_TIMEOUT_S
+                    acquired = False
+                    while True:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            acquired = True
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                break
+                            time.sleep(0.02)
+                    if not acquired:
+                        raise GeminiCliError('LOCK_TIMEOUT', diagnostic_class='oauth_lock_timeout')
+                    write_private_file_atomic(target, updated, file_mode=0o600, dir_mode=0o700)
+                finally:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(fd)
+            else:
+                write_private_file_atomic(target, updated, file_mode=0o600, dir_mode=0o700)
 
     async def invoke_text(
         self,
@@ -413,30 +675,45 @@ class GeminiCliTransport:
         system: str = '',
         timeout_s: float = 180.0,
         api_key: str | None = None,
+        allow_vertex: bool = False,
     ) -> dict:
+        try:
+            validated_model = validate_model_id(model)
+        except ValueError as exc:
+            raise GeminiCliError('INVALID_MODEL', diagnostic_class='invalid_model') from exc
         binary = self.binary_path()
         if not binary:
             raise GeminiCliError('CLI_NOT_INSTALLED', diagnostic_class='cli_not_installed')
-        self.ensure_settings(auth_type='gemini-api-key' if api_key else 'oauth-personal')
 
         run_dir = Path(tempfile.mkdtemp(prefix='jiuwen-gemini-turn-'))
+        try:
+            os.chmod(run_dir, 0o700)
+        except OSError:
+            pass
         system_file: Path | None = None
         process: asyncio.subprocess.Process | None = None
+        use_oauth = oauth_enabled() and not api_key
+        initial_oauth_bytes: bytes | None = None
         try:
+            write_text_only_settings(run_dir, auth_type='gemini-api-key' if api_key else 'oauth-personal')
+            if use_oauth:
+                initial_oauth_bytes = self._copy_oauth_creds_to_run_dir(run_dir)
             if system and system.strip():
                 system_file = run_dir / 'SYSTEM.md'
-                system_file.write_text(system.strip() + '\n', encoding='utf-8')
-                stdin_payload = f'SYSTEM INSTRUCTIONS:\n{system.strip()}\n\nREQUEST:\n{prompt}'
-            else:
-                stdin_payload = prompt
+                write_private_file_atomic(system_file, system.strip() + '\n', file_mode=0o600, dir_mode=0o700)
+            stdin_payload = prompt
 
             env = child_environment(
-                self.gemini_home,
+                run_dir,
                 api_key=api_key,
                 system_md_path=system_file,
                 no_browser=True,
+                allow_vertex=allow_vertex,
             )
-            cmd = [binary, '--model', model, '--output-format', 'json']
+            cmd = [binary, f'--model={validated_model}', '--output-format', 'json']
+            popen_kwargs: dict[str, object] = {}
+            if os.name == 'posix':
+                popen_kwargs['start_new_session'] = True
             try:
                 process = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -445,6 +722,7 @@ class GeminiCliTransport:
                     stderr=asyncio.subprocess.PIPE,
                     cwd=str(run_dir),
                     env=env,
+                    **popen_kwargs,
                 )
             except OSError as exc:
                 raise GeminiCliError('CLI_NOT_INSTALLED', diagnostic_class='cli_not_installed') from exc
@@ -455,6 +733,9 @@ class GeminiCliTransport:
             except TimeoutError as exc:
                 raise GeminiCliError('RUNTIME_TIMEOUT', diagnostic_class='runtime_timeout') from exc
 
+            if use_oauth:
+                await asyncio.to_thread(self._sync_oauth_creds_back, run_dir, initial_oauth_bytes)
+
             stdout_text = raw_out.decode('utf-8', errors='replace')
             stderr_text = raw_err.decode('utf-8', errors='replace')
             if process.returncode != 0:
@@ -463,16 +744,15 @@ class GeminiCliTransport:
             return {
                 'text': parsed['text'],
                 'usage': parsed['usage'],
-                'identity': {'effective': model, 'provider': 'gemini'},
+                'identity': {'effective': validated_model, 'provider': 'gemini'},
             }
         finally:
-            if process is not None and process.returncode is None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await process.wait()
-                except Exception:
-                    pass
-            shutil.rmtree(run_dir, ignore_errors=True)
+            try:
+                if process is not None and process.returncode is None:
+                    terminate_process_group(process)
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=3.0)
+                    except (Exception, asyncio.CancelledError):
+                        pass
+            finally:
+                shutil.rmtree(run_dir, ignore_errors=True)

@@ -24,7 +24,7 @@ from referencing.exceptions import Unresolvable
 
 from .service import SubscriptionService
 from .transport import CodexError, agent_mode_enabled
-from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
+from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError, validate_model_id
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_PARALLEL_TOOL_CALLS = 8
@@ -205,9 +205,9 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                 raise ValueError('Unsupported completion request')
             req_model = body.get('model')
             if pool is not None:
-                if not isinstance(req_model, str) or not req_model.strip():
+                if not isinstance(req_model, str) or not req_model:
                     raise ValueError('Unsupported completion request')
-                req_model = req_model.strip()
+                validate_model_id(req_model)
                 allowed_models = set(pool.accepted_models()) | {model}
                 if req_model not in allowed_models and not req_model.lower().startswith(('gemini-', 'gemini/', 'gpt-', 'codex/')):
                     raise ValueError('Unsupported completion request')

@@ -159,13 +159,14 @@ print(json.dumps({{
     assert reply['identity'] == {'effective': 'gemini-2.5-pro', 'provider': 'gemini'}
     assert reply['usage']['input_tokens'] == 500
     captured = json.loads(capture_file.read_text(encoding='utf-8'))
-    assert captured['stdin_len'] > 160_000
+    assert captured['stdin_len'] == 160_000
     assert '--output-format' in captured['argv'] and 'json' in captured['argv']
+    assert '--model=gemini-2.5-pro' in captured['argv']
     assert captured['api_key_present'] is True
     assert captured['system_md_exists'] is True
-    assert captured['gemini_home'] == str((tmp_path / 'gemini-home').resolve())
-    # Isolated settings.json written inside GEMINI_CLI_HOME
-    assert (tmp_path / 'gemini-home' / '.gemini' / 'settings.json').is_file()
+    # Each turn uses an isolated per-turn run_dir rather than the shared gemini-home.
+    assert captured['gemini_home'] != str((tmp_path / 'gemini-home').resolve())
+    assert not (tmp_path / 'gemini-home' / '.gemini' / 'settings.json').exists()
 
 
 def test_gemini_service_oauth_and_api_key_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -212,13 +213,19 @@ raise SystemExit(1)
     st_out = asyncio.run(svc.logout())
     assert st_out['logged_in'] is False and st_out['state'] == 'signed_out'
 
-    # 3) Headless Google OAuth login -> URL capture -> complete_login with callback URL
+    # 3) Headless Google OAuth login requires explicit opt-in, matching attempt ID, and redacts email/domain
+    monkeypatch.setenv('FACTORY_GEMINI_ALLOW_OAUTH', '1')
     st_login = asyncio.run(svc.login())
     assert st_login['state'] == 'signing_in'
+    assert st_login['oauth_enabled'] is True
     assert st_login['auth_url'].startswith('https://accounts.google.com/o/oauth2/v2/auth')
-    st_done = asyncio.run(svc.complete_login('http://localhost:8085/callback?code=auth-code-999&state=xyz123'))
+    st_done = asyncio.run(svc.complete_login(
+        'http://localhost:8085/callback?code=auth-code-999&state=xyz123',
+        login_attempt_id=st_login['login_attempt_id'],
+    ))
     assert st_done['logged_in'] is True and st_done['auth_mode'] == 'oauth'
-    assert st_done['account_hint'] == 'al***@example.com'
+    assert st_done['account_hint'] == 'Google OAuth'
+    assert 'example.com' not in json.dumps(st_done)
 
 
 def test_model_pool_bridge_routes_codex_and_gemini_with_tools_and_failover(tmp_path: Path):
@@ -262,7 +269,8 @@ print(json.dumps({
     ids = {row['id']: row['owned_by'] for row in models_resp.json()['data']}
     assert ids['gpt-6.2-sol'] == 'codex'
     assert ids['gemini-2.5-pro'] == 'gemini'
-    assert ids['gemini-2.5-flash'] == 'gemini'
+    assert ids['gemini-3.5-flash'] == 'gemini'
+    assert 'gemini-2.5-flash' not in ids
 
     # 2) gpt-6.2-sol routes to Codex CLI
     r_codex = client.post('/v1/chat/completions', headers=headers, json={
@@ -417,7 +425,8 @@ def test_external_cli_catalog_probes_gemini_binary(tmp_path: Path, monkeypatch: 
     monkeypatch.delenv('FACTORY_GEMINI_MODELS', raising=False)
     models = asyncio.run(external_cli_catalog._probe_models('gemini', str(fake_cli)))
     assert 'gemini-2.5-pro' in models
-    assert 'gemini-2.5-flash' in models
+    assert 'gemini-3.5-flash' in models
+    assert 'gemini-2.5-flash' not in models
 
     monkeypatch.setenv('FACTORY_GEMINI_MODELS', 'gemini-2.5-pro, gemini-2.5-flash-lite')
     overridden = asyncio.run(external_cli_catalog._probe_models('gemini', str(fake_cli)))
@@ -492,6 +501,7 @@ time.sleep(30)
     root = tmp_path / 'gemini-pty-profile'
     svc = GeminiSubscriptionService(root, transport=GeminiCliTransport(root / 'gemini-home', binary=str(fake_cli)))
 
+    monkeypatch.setenv('FACTORY_GEMINI_ALLOW_OAUTH', '1')
     started = asyncio.run(svc.login())
     assert started['state'] == 'signing_in'
     assert started['auth_url'] == 'https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=pty123'
@@ -501,7 +511,8 @@ time.sleep(30)
     assert done['state'] == 'ready'
     assert done['logged_in'] is True
     assert done['auth_mode'] == 'oauth'
-    assert done['account_hint'] == 'xi***@example.com'
+    assert done['account_hint'] == 'Google OAuth'
+    assert 'example.com' not in json.dumps(done)
 
 
 

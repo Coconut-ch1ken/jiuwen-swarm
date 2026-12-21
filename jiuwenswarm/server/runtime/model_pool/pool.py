@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from jiuwenswarm.factory import redact
 from jiuwenswarm.server.runtime.codex_subscription.service import SubscriptionService as CodexSubscriptionService
 from jiuwenswarm.server.runtime.codex_subscription.transport import CodexError
 from jiuwenswarm.server.runtime.gemini_subscription import (
@@ -26,6 +27,10 @@ from jiuwenswarm.server.runtime.gemini_subscription import (
     GEMINI_AUTH_HOSTS,
     GeminiCliError,
     GeminiSubscriptionService,
+    safe_gemini_auth_url,
+    safe_oauth_url,
+    validate_model_id,
+    write_private_file_atomic,
 )
 
 CODEX_AUTH_HOSTS: frozenset[str] = frozenset({'auth.openai.com', 'auth0.openai.com', 'auth.chatgpt.com'})
@@ -46,13 +51,15 @@ _ROLE_KEYS: frozenset[str] = frozenset({'intent', 'planner', 'scheduler', 'actor
 
 
 def safe_provider_auth_url(provider: str, url: object) -> str | None:
-    if not isinstance(url, str) or not url.strip():
-        return None
-    parsed = urlsplit(url.strip())
-    allowed = CODEX_AUTH_HOSTS if provider == 'codex' else GEMINI_AUTH_HOSTS if provider == 'gemini' else ALLOWED_OAUTH_HOSTS
-    if parsed.scheme != 'https' or (parsed.hostname or '').lower() not in allowed:
-        return None
-    return url.strip()
+    if provider == 'gemini':
+        return safe_gemini_auth_url(url)
+    if provider == 'codex':
+        return safe_oauth_url(url, CODEX_AUTH_HOSTS)
+    return safe_oauth_url(
+        url,
+        ALLOWED_OAUTH_HOSTS,
+        path_prefixes={'accounts.google.com': '/o/oauth2/'},
+    )
 
 
 def default_pool_root() -> Path:
@@ -193,7 +200,7 @@ class ModelPoolService:
             elif data['default_provider'] == 'gemini' and env_model not in data['gemini_models']:
                 data['gemini_models'].insert(0, env_model)
 
-        if self.routing_path.is_file():
+        if self.routing_path.is_file() and not self.routing_path.is_symlink():
             try:
                 saved = json.loads(self.routing_path.read_text(encoding='utf-8'))
             except (OSError, ValueError):
@@ -201,20 +208,35 @@ class ModelPoolService:
             if isinstance(saved, dict):
                 if saved.get('default_provider') in SUPPORTED_PROVIDERS:
                     data['default_provider'] = saved['default_provider']
-                if isinstance(saved.get('default_model'), str) and saved['default_model'].strip():
-                    data['default_model'] = saved['default_model'].strip()
+                raw_default = saved.get('default_model')
+                if isinstance(raw_default, str):
+                    try:
+                        data['default_model'] = validate_model_id(raw_default)
+                    except ValueError:
+                        pass
                 if isinstance(saved.get('failover_enabled'), bool):
                     data['failover_enabled'] = saved['failover_enabled']
                 if isinstance(saved.get('role_models'), dict):
-                    data['role_models'] = {
-                        str(k): str(v).strip()
-                        for k, v in saved['role_models'].items()
-                        if str(k) in _ROLE_KEYS and isinstance(v, str) and v.strip()
-                    }
+                    valid_roles: dict[str, str] = {}
+                    for k, v in saved['role_models'].items():
+                        if str(k) not in _ROLE_KEYS or not isinstance(v, str):
+                            continue
+                        try:
+                            valid_roles[str(k)] = validate_model_id(v)
+                        except ValueError:
+                            continue
+                    data['role_models'] = valid_roles
                 for key in ('gemini_models', 'codex_models'):
                     raw_list = saved.get(key)
                     if isinstance(raw_list, list):
-                        cleaned = [str(x).strip() for x in raw_list if isinstance(x, str) and x.strip()]
+                        cleaned: list[str] = []
+                        for x in raw_list:
+                            if not isinstance(x, str):
+                                continue
+                            try:
+                                cleaned.append(validate_model_id(x))
+                            except ValueError:
+                                continue
                         if cleaned:
                             data[key] = list(dict.fromkeys(cleaned))
         return data
@@ -229,9 +251,10 @@ class ModelPoolService:
                 raise ValueError(f'Unsupported default_provider {prov!r}; expected one of {SUPPORTED_PROVIDERS}.')
             current['default_provider'] = prov
         if 'default_model' in payload:
-            model = str(payload.get('default_model') or '').strip()
-            if not model or len(model) > 128 or any(ch.isspace() for ch in model):
+            raw_model = payload.get('default_model')
+            if not isinstance(raw_model, str):
                 raise ValueError('default_model must be a non-empty model identifier without whitespace.')
+            model = validate_model_id(raw_model)
             current['default_model'] = model
             if 'default_provider' not in payload:
                 current['default_provider'] = infer_provider_for_model(model, default_provider=current['default_provider'])
@@ -246,11 +269,14 @@ class ModelPoolService:
                 rkey = str(role).strip().lower()
                 if rkey not in _ROLE_KEYS:
                     raise ValueError(f'Unsupported role {role!r}; expected one of {sorted(_ROLE_KEYS)}.')
-                if model_id is None or str(model_id).strip() == '':
+                if model_id is None or (isinstance(model_id, str) and model_id == ''):
                     continue
-                mval = str(model_id).strip()
-                if len(mval) > 128 or any(ch.isspace() for ch in mval):
+                if not isinstance(model_id, str):
                     raise ValueError(f'Invalid model identifier for role {rkey}.')
+                try:
+                    mval = validate_model_id(model_id)
+                except ValueError as exc:
+                    raise ValueError(f'Invalid model identifier for role {rkey}.') from exc
                 cleaned_roles[rkey] = mval
             current['role_models'] = cleaned_roles
         for key in ('gemini_models', 'codex_models'):
@@ -258,20 +284,23 @@ class ModelPoolService:
                 raw_list = payload.get(key)
                 if not isinstance(raw_list, list) or not raw_list:
                     raise ValueError(f'{key} must be a non-empty list of model identifiers.')
-                cleaned = [str(x).strip() for x in raw_list if isinstance(x, str) and x.strip() and len(str(x).strip()) <= 128]
+                cleaned: list[str] = []
+                for item in raw_list:
+                    cleaned.append(validate_model_id(item))
                 if not cleaned:
                     raise ValueError(f'{key} must contain at least one valid model identifier.')
                 current[key] = list(dict.fromkeys(cleaned))
 
+        if self.root.is_symlink() or self.routing_path.is_symlink():
+            raise ValueError('Unsafe routing path.')
         existing_saved: dict[str, Any] = {}
-        if self.routing_path.is_file():
+        if self.routing_path.is_file() and not self.routing_path.is_symlink():
             try:
                 raw_saved = json.loads(self.routing_path.read_text(encoding='utf-8'))
                 if isinstance(raw_saved, dict):
                     existing_saved = raw_saved
             except (OSError, ValueError):
                 existing_saved = {}
-
         to_persist: dict[str, Any] = {
             'default_provider': current['default_provider'],
             'default_model': current['default_model'],
@@ -281,15 +310,12 @@ class ModelPoolService:
         for key in ('gemini_models', 'codex_models'):
             if key in payload or key in existing_saved:
                 to_persist[key] = current[key]
-
-        self.root.mkdir(parents=True, exist_ok=True)
-        tmp = self.routing_path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(to_persist, indent=2), encoding='utf-8')
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        tmp.replace(self.routing_path)
+        write_private_file_atomic(
+            self.routing_path,
+            json.dumps(to_persist, indent=2),
+            file_mode=0o600,
+            dir_mode=0o700,
+        )
         return current
 
     async def _probe_bridge_health(self) -> dict[str, Any] | None:
@@ -500,11 +526,13 @@ class ModelPoolService:
         key = self._validate_provider(provider)
         routing = self.load_routing()
         if key == 'gemini':
-            chosen = (model or (routing.get('gemini_models') or list(DEFAULT_GEMINI_MODELS))[0]).strip()
+            raw_chosen = (routing.get('gemini_models') or list(DEFAULT_GEMINI_MODELS))[0] if model is None else model
+            chosen = validate_model_id(raw_chosen)
             return await self._gemini_service.test_connection(model=chosen)
 
         started = time.monotonic()
-        chosen = (model or (routing.get('codex_models') or list(DEFAULT_CODEX_MODELS))[0]).strip()
+        raw_chosen = (routing.get('codex_models') or list(DEFAULT_CODEX_MODELS))[0] if model is None else model
+        chosen = validate_model_id(raw_chosen)
         codex_st = await self._codex_status(routing)
         if not codex_st['installed']:
             return {
@@ -553,7 +581,7 @@ class ModelPoolService:
                 'model': chosen,
                 'latency_ms': round((time.monotonic() - started) * 1000),
                 'auth_mode': 'oauth',
-                'reply_preview': str(reply.get('text') or '')[:40],
+                'reply_preview': str(redact.sanitize(str(reply.get('text') or '')))[:40],
                 'error_code': None,
                 'detail': 'Codex CLI probe succeeded.',
                 'remediation': None,
@@ -587,7 +615,15 @@ class ModelPoolService:
             routing.get('default_model', ''),
             'pool/auto',
         ]
-        return list(dict.fromkeys(m for m in models if m))
+        valid: list[str] = []
+        for m in models:
+            if not isinstance(m, str):
+                continue
+            try:
+                valid.append(validate_model_id(m))
+            except ValueError:
+                continue
+        return list(dict.fromkeys(valid))
 
     async def invoke_governed(
         self,
