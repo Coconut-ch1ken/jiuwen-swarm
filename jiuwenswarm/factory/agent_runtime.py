@@ -483,7 +483,13 @@ async def _run(request, mcp_path, role, events, settings):
     if role == 'actor':
         instructions += (f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}. '
                          'Use the host-captured diff identity from node check receipts for checker claims. '
-                         'Local patch diagnostics can serialize the same source changes differently.')
+                         'Local patch diagnostics can serialize the same source changes differently. '
+                         'Keep JSON tool-call string arguments concise (< 1,500 chars); do not embed large '
+                         'multi-line markdown reports or code dumps inline in tool-call JSON. For large '
+                         'reports or engine maps, write the content to a file inside FACTORY_WORKSPACE first '
+                         'and publish it by path via factory.evidence.publish(type="artifact", '
+                         'record={"path": "<relative_or_abs_path>", "media_type": "text/markdown"}), then cite '
+                         'the returned artifact_id in observations or node_check refs.')
     query = request.params['query']
     packet = _handoff_packet(query, env) if role == 'actor' else None
     from .deep_agent_runtime import SCHEDULER_HARD_BUDGET
