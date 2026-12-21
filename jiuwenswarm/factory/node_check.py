@@ -2295,8 +2295,8 @@ class NodeChecks:
         if 'ccs' in spec:
             if context.get('final') is None:
                 raise CheckError('A CC sign-off requires a node contract with its objective and output criteria')
-            if any(value is not None for value in (checkout, diff_path, verifier_inputs, refs)):
-                raise CheckError('Submit the candidate inputs keyed by output name in candidates')
+            if any(bool(value) for value in (checkout, diff_path, verifier_inputs, refs)):
+                raise CheckError('Submit the candidate inputs keyed by output name in candidates (omit top-level checkout/diff_path/verifier_inputs/refs)')
             return self._start_decision(task, node, context, output, candidates, step_claim, background)
         entry = self._entry(task, node, output, context)
         return self._measure(task, node, context, entry, checkout, diff_path, verifier_inputs, refs, background)
@@ -2397,7 +2397,14 @@ class NodeChecks:
             raise CheckError('The graph check differs from its node contract')
         parts = {'cc:' + c['cc']: c for c in spec['ccs']}
         if selector != 'node' and selector not in parts:
-            raise CheckError('Select a CC check or node verdict: ' + ', '.join([*parts, 'node']))
+            out_names = [o['name'] for o in spec.get('outputs', [])]
+            example_out = out_names[0] if out_names else 'output'
+            raise CheckError(
+                'Select a CC check or node verdict in `output`: '
+                + ', '.join([*parts, 'node'])
+                + f'; and key `candidates` by contracted output name {out_names}, e.g. '
+                + f'{{"output": "{next(iter(parts), "node")}", "candidates": {{"{example_out}": {{"refs": {{"evidence_ids": ["..."]}}}}}}}}'
+            )
         if not isinstance(candidates, dict) or not all(isinstance(entry, dict) for entry in candidates.values()):
             raise CheckError('Supply candidates keyed by the contracted output names')
         task_id, node_id = task['task_id'], node['node_id']

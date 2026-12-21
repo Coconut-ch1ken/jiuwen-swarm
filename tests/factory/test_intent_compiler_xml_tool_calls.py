@@ -174,7 +174,7 @@ def test_configured_max_rounds_reads_env_and_clamps(monkeypatch):
     monkeypatch.setenv('FACTORY_INTENT_MAX_ROUNDS', '5')
     assert ic.configured_max_rounds() == 5
     monkeypatch.setenv('FACTORY_INTENT_MAX_ROUNDS', '99')
-    assert ic.configured_max_rounds() == 10
+    assert ic.configured_max_rounds() == 15
     monkeypatch.setenv('FACTORY_INTENT_MAX_ROUNDS', '0')
     assert ic.configured_max_rounds() == 1
     monkeypatch.setenv('FACTORY_INTENT_MAX_ROUNDS', 'abc')
