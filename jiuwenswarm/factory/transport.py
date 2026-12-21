@@ -15,6 +15,22 @@ class TransientTransportError(RuntimeError):
     """A model call exhausted its transport retry budget."""
 
 
+def is_server_500_error(exc):
+    """Return True when an exception chain carries an HTTP 500 server error (e.g. tool-call parse 500)."""
+    seen = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (openai.APIStatusError, httpx.HTTPStatusError)):
+            response = getattr(cur, 'response', None)
+            if response is not None and getattr(response, 'status_code', None) == 500:
+                return True
+        if getattr(cur, 'status_code', None) == 500:
+            return True
+        cur = cur.__cause__
+    return False
+
+
 def is_transient_transport(exc):
     """Classify structured provider errors, including causes wrapped by openJiuwen."""
     while exc is not None:
@@ -29,7 +45,7 @@ def is_transient_transport(exc):
     return False
 
 
-async def retry_model_call(call):
+async def retry_model_call(call, *, on_retry=None):
     try:
         retries = max(0, int(os.getenv('FACTORY_TRANSPORT_MAX_RETRIES', '4')))
     except ValueError:
@@ -50,5 +66,7 @@ async def retry_model_call(call):
             if attempt == retries:
                 raise TransientTransportError(
                     f'Model bridge unavailable after {attempt + 1} call(s): {exc}') from exc
+            if on_retry is not None:
+                on_retry(attempt, exc)
             await asyncio.sleep(delay)
             delay *= 2

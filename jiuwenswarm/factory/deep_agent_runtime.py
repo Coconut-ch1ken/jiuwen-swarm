@@ -22,7 +22,7 @@ from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.rails.base import AgentCallbackContext, DeepAgentRail
 
 from .agent_runtime import MAX_TOOL_OUTPUT_BYTES as DEFAULT_MAX_TOOL_OUTPUT_BYTES
-from .transport import retry_model_call
+from .transport import is_server_500_error, retry_model_call
 SCHEDULER_SOFT_BUDGET = 12
 SCHEDULER_HARD_BUDGET = 24
 ACTOR_SOFT_BUDGET = 54
@@ -206,10 +206,60 @@ class FactoryDecisionWrapUpRail(DeepAgentRail):
                 msgs.append({'role': 'system', 'content': nudge})
 
 
+_TOOL_CALL_500_RECOVERY_HINT = (
+    '[FactoryToolCallRecovery] The previous model response failed with HTTP 500 during server-side '
+    'response/tool-call parsing (commonly caused by embedding a large or multi-line markdown/code '
+    'document inside a single JSON tool-call string argument). Keep every JSON tool-call string '
+    'argument short and concise (< 1,500 chars) without raw multi-line markdown or code blocks. '
+    'For large reports or maps, write the content to a file inside FACTORY_WORKSPACE first and '
+    'publish it by path with factory.evidence.publish(type="artifact", record={"path": "<file>", '
+    '"media_type": "text/markdown"}), then cite the returned artifact_id.'
+)
+
+
+def _append_recovery_message(messages: Any, hint: str) -> Any:
+    """Return a copy of messages with a recovery system hint appended (without mutating caller state)."""
+    if isinstance(messages, str):
+        return f'{messages}\n\n{hint}'
+    if isinstance(messages, list):
+        updated = list(messages)
+        if updated and not isinstance(updated[0], dict):
+            try:
+                from openjiuwen.core.foundation.llm.schema.message import SystemMessage
+                updated.append(SystemMessage(content=hint))
+                return updated
+            except Exception:
+                pass
+        updated.append({'role': 'system', 'content': hint})
+        return updated
+    return messages
+
+
 class _TransportRetryModel(Model):
     async def invoke(self, *args, **kwargs):
         invoke = super().invoke
-        return await retry_model_call(lambda: invoke(*args, **kwargs))
+        call_args = list(args)
+        call_kwargs = dict(kwargs)
+        injected_recovery = False
+
+        def _on_retry(_attempt: int, exc: BaseException) -> None:
+            nonlocal injected_recovery
+            if injected_recovery or not is_server_500_error(exc):
+                return
+            injected_recovery = True
+            if call_args:
+                call_args[0] = _append_recovery_message(call_args[0], _TOOL_CALL_500_RECOVERY_HINT)
+            elif 'messages' in call_kwargs:
+                call_kwargs['messages'] = _append_recovery_message(
+                    call_kwargs['messages'], _TOOL_CALL_500_RECOVERY_HINT
+                )
+            # Nudge temperature slightly above 0 on retry so greedy decoding does not repeat the exact
+            # same malformed/oversized tool call.
+            current_temp = call_kwargs.get('temperature')
+            if current_temp is None or (isinstance(current_temp, (int, float)) and current_temp < 0.2):
+                call_kwargs['temperature'] = 0.2
+
+        return await retry_model_call(lambda: invoke(*call_args, **call_kwargs), on_retry=_on_retry)
 
 
 def build_openai_model(

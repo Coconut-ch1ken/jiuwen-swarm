@@ -14,7 +14,11 @@ choose any repair only after inspecting evidence.
 Decision hypothesis, uncertainty, expected_evidence, stop_condition and
 reason_for_change are text. Structured arrays/objects belong in observations,
 action or budget. Observation limitations is text; structured reports belong in
-values or JSON artifacts.
+values or JSON artifacts. For large reports or markdown maps (> 1.5 KB), write
+the file inside FACTORY_WORKSPACE first and publish it by path with
+factory.evidence.publish(type="artifact", record={"path": "<file>",
+"media_type": "text/markdown"}) instead of embedding large multi-line text
+inline in a JSON tool-call argument.
 
 For every cycle:
 1. Use factory.evidence.query/read to learn details; host messages contain IDs
