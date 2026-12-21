@@ -71,7 +71,7 @@ These apply to work under `jiuwenswarm/factory/`, `jiuwenswarm/ccv2/` and the Fa
 3. Keep the protocol lightweight: the factory builds no registry service, planner or intent compiler of its own. Plans come from the planner component through `jiuwenswarm/factory/planner.py` (a stand-in is supplied); see `docs/architecture/factory/INTEGRATION.md`.
 4. Preserve unrelated work and credentials; never write secrets into artifacts. Do not commit, push, merge or deploy unless asked.
 5. 5175 is the only local web host port.
-6. Codex integration lives in `jiuwenswarm/server/runtime/codex_subscription/`, `agent_adapter/interface_codex.py`, `gateway_adapter/codex_adapter.py` and `jiuwenswarm/codex_start.py`. The factory reuses them; do not fork them.
+6. Codex integration lives in `jiuwenswarm/server/runtime/codex_subscription/`, `agent_adapter/interface_codex.py`, `gateway_adapter/codex_adapter.py` and `jiuwenswarm/codex_start.py`; Gemini CLI completions stand-in and the multi-provider model pool live in `jiuwenswarm/server/runtime/gemini_subscription/` and `jiuwenswarm/server/runtime/model_pool/`. The factory reuses them; do not fork them.
 
 ## Factory feature (amended)
 The iterative inference factory has a feature-scoped exception for its evidence-driven controller; follow [AMENDMENT.md](docs/architecture/factory/AMENDMENT.md). The host enforces authority and lifecycle; the agent chooses actions. [MIGRATION.md](docs/architecture/factory/MIGRATION.md) maps M1 concerns to the factory and explains the legacy-config guard and rollback. In-run revision retains host contract, authority and lifecycle checks. All existing rules remain in force outside that amendment.
@@ -79,6 +79,6 @@ The iterative inference factory has a feature-scoped exception for its evidence-
 ## Factory Scheduler and CC runtime
 
 - Run the Factory Scheduler and the migrated CC roles (Actor, Checker, and CC Factory) on `openjiuwen.harness.deep_agent.DeepAgent` through `jiuwenswarm.factory.deep_agent_runtime`.
-- These roles use OpenAI-compatible completions endpoints configured through `FACTORY_*_OPENAI_BASE_URL`. Codex may serve as a completions stand-in for these roles.
+- These roles use OpenAI-compatible completions endpoints configured through `FACTORY_*_OPENAI_BASE_URL`. Codex CLI and Gemini CLI may serve strictly as completions stand-ins via the governed multi-provider model pool, never as direct Factory agent runtimes.
 - Factory CC role declarations use the `openjiuwen.deep_agent` contract in `roles.json`. Keep model-facing tool outputs at or below 8192 bytes and retain references to full receipts. Use `METHOD.md` for capsule skill guidance.
 - Persist oversized Factory tool receipts with credentials redacted and retain their receipt IDs in compacted output. Expose `cc_read_receipt` only for unrestricted turns (`authorize is None`). Scope reads to the task, role, and session, and fit each page and its pagination metadata within the same 8192-byte limit.

@@ -409,3 +409,41 @@ def test_worker_environment_applies_cockpit_settings_active_model_routing(tmp_pa
     assert env['FACTORY_ACTOR_MODEL'] == 'gemini-2.5-flash'
 
 
+def test_external_cli_catalog_probes_gemini_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """external_cli_catalog discovers Gemini CLI models without issuing any model request."""
+    from jiuwenswarm.common import external_cli_catalog
+
+    fake_cli = _make_fake_gemini_cli(tmp_path, "print('0.74.1')\n")
+    monkeypatch.delenv('FACTORY_GEMINI_MODELS', raising=False)
+    models = asyncio.run(external_cli_catalog._probe_models('gemini', str(fake_cli)))
+    assert 'gemini-2.5-pro' in models
+    assert 'gemini-2.5-flash' in models
+
+    monkeypatch.setenv('FACTORY_GEMINI_MODELS', 'gemini-2.5-pro, gemini-2.5-flash-lite')
+    overridden = asyncio.run(external_cli_catalog._probe_models('gemini', str(fake_cli)))
+    assert list(overridden.keys()) == ['gemini-2.5-pro', 'gemini-2.5-flash-lite']
+
+    from jiuwenswarm.server.runtime import gemini_subscription
+    monkeypatch.setattr(gemini_subscription, 'find_gemini_binary', lambda _explicit=None: None)
+    with pytest.raises(FileNotFoundError):
+        asyncio.run(external_cli_catalog._probe_models('gemini', '/missing/gemini'))
+
+
+def test_studio_deploy_artifacts_include_gemini_cli_and_model_pool():
+    """Studio container & compose wire @google/gemini-cli and persistent model-pool state."""
+    repo = Path(__file__).resolve().parents[2]
+    dockerfile = (repo / 'deploy' / 'factory' / 'Dockerfile.studio').read_text(encoding='utf-8')
+    compose_txt = (repo / 'deploy' / 'factory' / 'compose.yaml').read_text(encoding='utf-8')
+    readme_txt = (repo / 'deploy' / 'factory' / 'README.md').read_text(encoding='utf-8')
+
+    assert 'ARG GEMINI_CLI_VERSION=' in dockerfile
+    assert '"@google/gemini-cli@${GEMINI_CLI_VERSION}"' in dockerfile
+    assert 'gemini --version' in dockerfile
+    assert '/home/studio/.jiuwenswarm/model-pool' in dockerfile
+    assert 'studio-model-pool:/home/studio/.jiuwenswarm/model-pool' in compose_txt
+    assert 'FACTORY_MODEL_POOL_ROOT' in compose_txt
+    assert '--enable-pool' in readme_txt
+    assert '#factory/cockpit?loop=settings' in readme_txt
+
+
+

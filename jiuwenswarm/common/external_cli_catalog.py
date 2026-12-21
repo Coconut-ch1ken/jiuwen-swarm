@@ -14,10 +14,15 @@ Probing starts the CLI and reads its model list; it issues no model request.
 
 import asyncio
 import logging
+import os
 import threading
 from typing import Any
 
-from jiuwenswarm.common.config import get_config, update_external_cli_builtin_models_in_config
+try:
+    from jiuwenswarm.common.config import get_config, update_external_cli_builtin_models_in_config
+except ModuleNotFoundError:  # pragma: no cover - minimal factory-only env without portalocker
+    get_config = None  # type: ignore[assignment]
+    update_external_cli_builtin_models_in_config = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +83,24 @@ async def _probe_models(cli_agent: str, cli_path: str | None) -> dict[str, list[
         from openjiuwen.harness_providers.claudecode import ClaudeCodeHarness, ClaudeCodeHarnessConfig
 
         harness = ClaudeCodeHarness(ClaudeCodeHarnessConfig(cli_path=cli_path or None))
+    elif cli_agent == "gemini":
+        from jiuwenswarm.server.runtime.gemini_subscription import (
+            DEFAULT_GEMINI_MODELS,
+            find_gemini_binary,
+        )
+
+        binary = find_gemini_binary(cli_path or None)
+        if not binary:
+            raise FileNotFoundError(
+                f"gemini CLI binary not found (path={cli_path or 'PATH'})"
+            )
+        raw_override = (os.environ.get("FACTORY_GEMINI_MODELS") or "").strip()
+        models = (
+            [item.strip() for item in raw_override.split(",") if item.strip()]
+            if raw_override
+            else list(DEFAULT_GEMINI_MODELS)
+        )
+        return {model_id: [] for model_id in models}
     else:
         from openjiuwen.harness_providers.codex import CodexHarness, CodexHarnessConfig
 
@@ -129,6 +152,14 @@ def refresh_external_cli_builtin_models(timeout_s: float = DEFAULT_PROBE_TIMEOUT
     Returns:
         The drift warnings, empty when every catalog already matched.
     """
+    global get_config, update_external_cli_builtin_models_in_config
+    if get_config is None or update_external_cli_builtin_models_in_config is None:
+        from jiuwenswarm.common.config import (
+            get_config as _get_config,
+            update_external_cli_builtin_models_in_config as _update_catalog,
+        )
+        get_config = _get_config
+        update_external_cli_builtin_models_in_config = _update_catalog
     team = get_config().get("modes", {}).get("team", {}).get("jiuwen_team", {})
     entries = team.get("external_cli_agents")
     if not isinstance(entries, list):

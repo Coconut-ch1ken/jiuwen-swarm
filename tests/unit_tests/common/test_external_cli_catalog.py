@@ -117,3 +117,34 @@ def test_refresh_skips_probing_when_no_catalog_is_declared(
     )
 
     assert refresh_external_cli_builtin_models() == []
+
+
+@pytest.mark.asyncio
+async def test_probe_models_supports_gemini_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_gemini = tmp_path / "gemini"
+    fake_gemini.write_text("#!/bin/sh\necho 0.74.1\n", encoding="utf-8")
+    fake_gemini.chmod(0o755)
+    monkeypatch.delenv("FACTORY_GEMINI_MODELS", raising=False)
+
+    reported = await catalog_module._probe_models("gemini", str(fake_gemini))
+    assert "gemini-2.5-pro" in reported
+    assert "gemini-2.5-flash" in reported
+    assert reported["gemini-2.5-pro"] == []
+
+    monkeypatch.setenv("FACTORY_GEMINI_MODELS", "gemini-2.5-pro, gemini-2.5-flash-lite")
+    custom = await catalog_module._probe_models("gemini", str(fake_gemini))
+    assert list(custom.keys()) == ["gemini-2.5-pro", "gemini-2.5-flash-lite"]
+
+
+@pytest.mark.asyncio
+async def test_probe_models_gemini_raises_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jiuwenswarm.server.runtime import gemini_subscription
+
+    monkeypatch.setattr(gemini_subscription, "find_gemini_binary", lambda _explicit=None: None)
+    with pytest.raises(FileNotFoundError, match="gemini CLI binary not found"):
+        await catalog_module._probe_models("gemini", "/nonexistent/gemini")
