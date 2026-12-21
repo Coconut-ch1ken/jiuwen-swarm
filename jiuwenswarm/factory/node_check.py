@@ -2746,13 +2746,31 @@ class NodeChecks:
                     except InconclusiveDecision as exc:
                         reply, passed, inconclusive = exc.reply, False, str(exc)
                     if source_review:
-                        values['agent_reply'] = dict(verdict=reply['verdict'],
-                            rules=[dict(status=row['status']) for row in reply['rules']])
-                        if not passed:
+                        audit_id = values['source_checker_audit']['artifact_id']
+                        declared_rules = []
+                        for row in reply.get('rules', ()):
+                            if not isinstance(row, dict):
+                                continue
+                            status = row['status']
+                            rule_name = row.get('rule')
+                            entry = {'status': status}
+                            if isinstance(rule_name, str) and rule_name.strip():
+                                entry['rule'] = rule_name
+                            declared_rules.append(entry)
+                            if status != 'pass' and isinstance(rule_name, str) and rule_name.strip():
+                                values['findings'].append(dict(
+                                    severity='blocker' if status == 'fail' else 'warning',
+                                    what=f'Source review rule {status}: {rule_name}',
+                                    rule=rule_name,
+                                    status=status,
+                                    evidence=audit_id,
+                                ))
+                        values['agent_reply'] = dict(verdict=reply['verdict'], rules=declared_rules)
+                        if not passed and not any(f.get('severity') == 'blocker' for f in values['findings']):
                             values['findings'].append(dict(severity='blocker',
                                 what=('Supply additional source evidence for the incomplete review.' if inconclusive
                                       else 'Recheck the submitted source claims against the authenticated receipts.'),
-                                evidence=values['source_checker_audit']['artifact_id']))
+                                evidence=audit_id))
                         reply = dict(findings=[], rules=[])
                     else:
                         values['agent_reply'] = reply
