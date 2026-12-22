@@ -1253,7 +1253,7 @@ def _retain_winner_source(directory, contender):
         lab_build._checkout(mirror, source, files, destination, {})
         lab_build._git(
             destination, '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Factory Lab', '-c', 'user.email=factory-lab@localhost',
-            'commit', '-q', '-m', 'Retain the certified Bluezone wave source',
+            'commit', '--allow-empty', '-q', '-m', 'Retain the certified Bluezone wave source',
         )
     return lab_build._git(destination, 'rev-parse', 'HEAD')
 
@@ -1607,6 +1607,44 @@ def _build_objective(
     return objective
 
 
+def _default_profiling_policy(spec, *, enrollment=None):
+    """Default nsys tier3a ON for managed/Bluezone waves unless explicitly opted out."""
+    from . import gui_kernel_profile, kernel_profile
+
+    raw = spec.get('profiling')
+    if raw is not None:
+        return kernel_profile.policy(raw)
+    if enrollment is not None:
+        return kernel_profile.policy({'profile_tier': 'tier3a'})
+    is_bluezone = (spec.get('target_profile') or BLUEZONE) == BLUEZONE
+    has_nsys = bool(shutil.which('nsys') or kernel_profile.tool('nsys') or gui_kernel_profile._installed_tool('nsys'))
+    if is_bluezone or has_nsys:
+        return kernel_profile.policy({'profile_tier': 'tier3a'})
+    return None
+
+
+def _infer_model_fully_resident(inputs, vram_limit, *, resident=False):
+    """Derive model_fully_resident from explicit residency flag or model size vs GPU VRAM budget."""
+    if resident:
+        return True
+    if not _speed(vram_limit) or not isinstance(inputs, dict):
+        return None
+    model_mib = None
+    model_path = inputs.get('model')
+    if model_path is not None:
+        try:
+            model_mib = Path(model_path).stat().st_size / (1024 ** 2)
+        except OSError:
+            model_mib = None
+    if model_mib is None:
+        size_gb = (inputs.get('model_meta') or {}).get('size_gb')
+        if _speed(size_gb):
+            model_mib = size_gb * 1024
+    if not _speed(model_mib):
+        return None
+    return bool(model_mib < vram_limit)
+
+
 async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None):
     from . import ai_planner, cc_scorecard, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph
     from . import fresh_bluezone_evidence as fresh_evidence
@@ -1775,9 +1813,11 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     observed_tokens = []
     head_trees = set()
     parent = spec.get('parent') or {}
-    from . import gui_kernel_profile, kernel_profile
-    profiling = kernel_profile.policy(spec.get('profiling', {'profile_tier': 'tier3a'} if enrollment else {}))
+    from . import gui_kernel_profile
+    profiling = _default_profiling_policy(spec, enrollment=enrollment)
     feedback = gui_kernel_profile.feedback(directory, parent) if profiling else None
+    model_fully_resident = _infer_model_fully_resident(inputs, vram_limit, resident=resident)
+    parent_tok_s = parent.get('decode_tok_s') if _speed(parent.get('decode_tok_s')) else None
     if measured:
         seed = fresh.identity['seed']
         parent = {'id': fresh.seed['id'], 'wave_id': directory.name,
@@ -2001,9 +2041,26 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 if {node['node_id'] for node in nodes if node.get('kind') == 'deliver'} != leaves:
                     raise ValueError('Scheduler changed the bounded delivery graph')
             _publish_cuda_profile(ctrl.store, task, agent_profile, profile_bytes, managed=managed, measured=measured)
+            wave_context = {}
+            if model_fully_resident is not None:
+                wave_context['model_fully_resident'] = model_fully_resident
+            if parent_tok_s is not None:
+                wave_context['parent_tok_s'] = parent_tok_s
+            wave_model_id = (model_meta.get('model_id') if isinstance(model_meta, dict) else None) or spec.get('model_id')
+            if wave_model_id:
+                wave_context['model_id'] = str(wave_model_id)
+            if wave_context:
+                ctrl.store.put_artifact(
+                    task_id,
+                    'gui:wave-context.json',
+                    (json.dumps(wave_context, sort_keys=True) + '\n').encode('utf-8'),
+                    'application/json',
+                    None,
+                )
             if feedback:
-                evidence_id = 'gui:' + kernel_profile.FILE
-                evidence_path = directory.parent / parent['wave_id'] / 'lab' / parent['id'] / kernel_profile.FILE
+                kp_file = getattr(gui_kernel_profile, 'FILE', 'kernel-profile.json')
+                evidence_id = 'gui:' + kp_file
+                evidence_path = directory.parent / parent['wave_id'] / 'lab' / parent['id'] / kp_file
                 evidence = evidence_path.read_bytes()
                 if hashlib.sha256(evidence).hexdigest() != parent['kernel_profile']['sha256']:
                     raise ValueError('Parent profile changed during preparation')
