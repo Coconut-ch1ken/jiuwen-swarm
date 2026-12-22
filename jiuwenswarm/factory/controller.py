@@ -621,19 +621,24 @@ class Controller:
             telemetry_emit(self.home, 'agent.turn', task_id, turn=turn, start=started,
                            duration_ms=(self.clock() - started) * 1000, tool_calls=calls,
                            tokens=tokens, outcome=outcome)
-        if turn_error in (TRANSIENT_TRANSPORT, MALFORMED_TOOL_CALL) or (
-                turn_error in {'TURN_FAILED', 'SIGN_IN_REQUIRED', 'SUBSCRIPTION_REQUIRED'}
-                and not produced_work and not (tokens or {}).get('output_tokens')
-                and evidence_signature() == initial_signature):
+        if turn_error in (TRANSIENT_TRANSPORT, MALFORMED_TOOL_CALL, 'TURN_FAILED', 'SIGN_IN_REQUIRED',
+                          'SUBSCRIPTION_REQUIRED'):
             from .run_pause import pause
-            reason = (f'Actor model bridge retries exhausted on turn {turn}: {error_detail}'
-                      if turn_error == TRANSIENT_TRANSPORT else
-                      f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})')
-            if turn_error == MALFORMED_TOOL_CALL:
+            # A bridge outage releases the reservation. Malformed JSON can follow productive tool calls.
+            unworked = turn_error == TRANSIENT_TRANSPORT or (
+                not produced_work and not (tokens or {}).get('output_tokens')
+                and evidence_signature() == initial_signature)
+            if turn_error == TRANSIENT_TRANSPORT:
+                reason = f'Actor model bridge retries exhausted on turn {turn}: {error_detail}'
+            elif turn_error == MALFORMED_TOOL_CALL:
                 reason = f'Actor generated invalid tool-call JSON on turn {turn}: {error_detail}'
+            elif unworked:
+                reason = f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})'
+            else:
+                return turn_error
             pause(self.store, task_id, reason, by='controller',
                   unworked=dict(node_id=node_id, turn=turn, session=session_id or task_id,
-                                code=turn_error, detail=error_detail))
+                                code=turn_error, detail=error_detail) if unworked else None)
             return 'ACTOR_UNAVAILABLE'
         return turn_error  # this turn's own error (parallel turns share last_turn_error)
 

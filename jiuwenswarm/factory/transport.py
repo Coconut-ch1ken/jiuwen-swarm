@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 
 import httpx
 import openai
@@ -22,40 +23,46 @@ class MalformedToolCallError(TransientTransportError):
     """The provider rejected generated tool arguments after bounded retries."""
 
 
-def is_tool_parse_error(exc):
-    """OpenJiuwen sometimes retains only the provider message."""
+def _causes(exc):
     seen = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
-        text = str(exc).lower()
-        if ('failed to parse tool call arguments as json' in text and
-                (getattr(exc, 'status_code', None) == 500 or 'error code: 500' in text)):
-            return True
+        yield exc
         exc = exc.__cause__
-    return False
+
+
+def _server_error(exc):
+    """Return (HTTP 500, tool argument parse failure), preferring the actual response over quoted errors."""
+    status = fallback = None
+    parse_failure = False
+    for error in _causes(exc):
+        if status is None:
+            response = getattr(error, 'response', None)
+            status = getattr(response, 'status_code', None) or getattr(error, 'status_code', None)
+            if status is not None and status != 500:
+                return False, False
+        text = str(error).lower()
+        if 'failed to parse tool call arguments as json' in text:
+            parse_failure = True
+        # OpenJiuwen can preserve the provider message without a response or chained cause.
+        if fallback is None and re.match(r'(?:\[\d+\]|internalservererror:|error code:)', text):
+            fallback = re.search(r'\berror code:\s*(\d{3})\b', text)
+    if status is None and parse_failure and fallback:
+        status = int(fallback[1])
+    return status == 500, status == 500 and parse_failure
+
+
+def is_tool_parse_error(exc):
+    return _server_error(exc)[1]
 
 
 def is_server_500_error(exc):
-    """Return True when an exception chain carries an HTTP 500 server error (e.g. tool-call parse 500)."""
-    if is_tool_parse_error(exc):
-        return True
-    seen = set()
-    cur = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if isinstance(cur, (openai.APIStatusError, httpx.HTTPStatusError)):
-            response = getattr(cur, 'response', None)
-            if response is not None and getattr(response, 'status_code', None) == 500:
-                return True
-        if getattr(cur, 'status_code', None) == 500:
-            return True
-        cur = cur.__cause__
-    return False
+    return _server_error(exc)[0]
 
 
 def is_transient_transport(exc):
     """Classify structured provider errors, including causes wrapped by openJiuwen."""
-    while exc is not None:
+    for exc in _causes(exc):
         if isinstance(exc, (TimeoutError, ConnectionResetError, httpx.TimeoutException,
                             httpx.RemoteProtocolError, openai.APIConnectionError)):
             return True
@@ -63,7 +70,6 @@ def is_transient_transport(exc):
             status = exc.response.status_code
             return status in {429, 502, 503, 504} or (
                 isinstance(exc, openai.InternalServerError) and 500 <= status < 600)
-        exc = exc.__cause__
     return False
 
 

@@ -35,6 +35,8 @@ def bridge(monkeypatch):
         step = script.pop(0)
         if isinstance(step, Exception):
             raise step
+        if isinstance(step, httpx.Response):
+            return step
         if isinstance(step, int):
             return httpx.Response(step, json={'error': {'message': f'injected bridge HTTP {step}'}})
         finish = 'tool_calls' if 'tool_calls' in step else 'stop'
@@ -177,9 +179,13 @@ def test_actor_exhaustion_preserves_handoff_and_passing_signoff(store, tmp_path,
     assert receipts[0] == signoff and [role for role, _ in reviewer.calls] == ['checker', 'node_verifier']
 
 
-def test_http_400_consumes_logical_tries_without_transport_retry(planned, bridge, scheduler_runner):
+@pytest.mark.parametrize('message', [
+    'Bad request',
+    'Bad request. Original failure was Error code: 500 - Failed to parse tool call arguments as JSON',
+])
+def test_http_400_consumes_logical_tries_without_transport_retry(planned, bridge, scheduler_runner, message):
     script, requests = bridge
-    script.extend([400] * SCHEDULER_TRIES)
+    script.extend(httpx.Response(400, json={'error': {'message': message}}) for _ in range(SCHEDULER_TRIES))
     ctrl = Controller(store=planned, scheduler=scheduler_runner)
     state = ctrl._load('pf')
     assert ctrl._run_scheduler_node('pf', state, 'integrate')

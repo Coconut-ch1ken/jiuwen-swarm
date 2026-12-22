@@ -484,20 +484,21 @@ async def _run(request, mcp_path, role, events, settings):
         instructions += (f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}. '
                          'Use the host-captured diff identity from node check receipts for checker claims. '
                          'Local patch diagnostics can serialize the same source changes differently. '
-                         'Keep JSON tool-call string arguments concise (< 1,500 chars); do not embed large '
-                         'multi-line markdown reports or code dumps inline in tool-call JSON. If no file writer is '
-                         'available, use compact inline JSON with escaped strings. Otherwise for large '
-                         'reports or engine maps, write the content to a file inside FACTORY_WORKSPACE first '
-                         'and publish it by path via factory.evidence.publish(type="artifact", '
-                         'record={"path": "<relative_or_abs_path>", "media_type": "text/markdown"}), then cite '
-                         'the returned artifact_id in observations or node_check refs.')
+                         'Keep JSON tool-call strings concise (< 1,500 chars). Escape quotes and newlines. '
+                         'For large reports or engine maps, write a file inside FACTORY_WORKSPACE when possible '
+                         'and use factory.evidence.publish with inputs={"type":"artifact","record":'
+                         '{"path":"<workspace file>","media_type":"text/markdown"}}.')
         if (Path(env['FACTORY_WORKSPACE']) / '.git').exists():
             instructions += (' Your workspace is already the Git root. When engine_inspector is bound, '
                              'call factory.engine_inspector.inspect with inputs={"source":"workspace","subpath":"."}. '
                              'Do not prepend the task source subpath. Check the receipt state before citing it.')
         instructions += (' Without a file writer use factory.evidence.publish with '
                          'inputs={"type":"artifact","record":{"text":"<short evidence>","media_type":"text/plain"}}. '
-                         'Only decisions use expected_rev. Use the returned artifact ID in evidence references.')
+                         'For either kind of supporting artifact, call factory.evidence.publish again with '
+                         'inputs={"type":"observation","record":{"values":{"node_id":"<node_id>",'
+                         '"summary":"<finding>"},"source_artifacts":["<artifact_id>"]}}. '
+                         'Use the current node and returned artifact ID. Cite the resulting obs_id in '
+                         'candidates[output].refs.evidence_ids. Only decisions use expected_rev.')
     query = request.params['query']
     packet = _handoff_packet(query, env) if role == 'actor' else None
     from .deep_agent_runtime import SCHEDULER_HARD_BUDGET

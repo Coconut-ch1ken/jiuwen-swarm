@@ -12,7 +12,7 @@ import tomllib
 
 import pytest
 
-from jiuwenswarm.factory import scheduler
+from jiuwenswarm.factory import run_pause, scheduler
 
 from jiuwenswarm.factory.api import dispatch
 from jiuwenswarm.factory.controller import Controller, configure_agent
@@ -113,6 +113,38 @@ def test_budget_exhaustion_partial(tmp_path, rig):
     assert result['outcome'] == 'partial'
     assert result['pending_attempts'] == ['a'] and result['pending_questions']
     assert result['budget_used']['turns'] == 1
+
+
+@pytest.mark.parametrize('activity', ['observation', 'tool', 'tokens', 'none'])
+def test_malformed_tool_call_respects_turn_budget_after_resume(tmp_path, rig, activity):
+    make_task(tmp_path, rig, max_turns=1)
+    calls = []
+
+    async def facade(request):
+        calls.append(request.params['factory_turn'])
+        if len(calls) > 1:
+            yield {'event_type': 'chat.final', 'content': 'Resumed'}
+            return
+        if activity == 'observation':
+            # Evidence can be durable before the tool result reaches the stream.
+            rig.store.append_observation('t', dict(values=dict(node_id='inspect', source='pinned checkout')))
+        elif activity == 'tool':
+            yield {'event_type': 'chat.tool_call', 'tool_call': {'name': 'cc_call'}}
+        error = {'event_type': 'chat.error', 'code': 'malformed_tool_call'}
+        if activity == 'tokens':
+            error['usage'] = {'output_tokens': 12}
+        yield error
+
+    rig.facade = facade
+    paused = asyncio.run(rig.run('t'))
+    assert paused['outcome'] == 'paused' and 'invalid tool-call JSON' in paused['stop_reason']
+    assert paused['budget_used']['turns'] == (0 if activity == 'none' else 1)
+    assert run_pause.unworked_turns(rig.store, 't', 'inspect') == ({1} if activity == 'none' else set())
+
+    rig.lift_pause('t', 'Retry after malformed tool call')
+    resumed = asyncio.run(rig.resume('t'))
+    assert calls == ([1, 2] if activity == 'none' else [1])
+    assert resumed['outcome'] == 'partial' and resumed['budget_used']['turns'] == 1
 
 
 def test_wall_clock_exhaustion_partial(tmp_path, rig):

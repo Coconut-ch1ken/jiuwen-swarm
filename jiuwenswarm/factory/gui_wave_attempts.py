@@ -77,7 +77,10 @@ def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
     if text.startswith('scheduler did not settle ') and re.search(r': replan (?:request )?[0-9a-f]{32}:', text):
         return diagnostic('scheduler_replan', 'factory')
     if 'invalid tool-call json' in text or 'failed to parse tool call arguments as json' in text:
-        return diagnostic('malformed_tool_call', 'factory' if text.startswith('scheduler did not settle ') else stage)
+        # A provider can quote an earlier 500 in a 400 or 503 response. Keep the outer status.
+        status = re.search(r'\b(?:error code:|http)\s*(\d{3})\b', text)
+        if not status or status[1] == '500':
+            return diagnostic('malformed_tool_call', 'factory' if text.startswith('scheduler did not settle ') else stage)
     if model_bridge_failed(text, stage=stage):
         return diagnostic('model_bridge_unavailable', 'factory' if text.startswith('scheduler did not settle ') else stage)
     if 'clone' in text and ('git' in text or 'source' in text):
