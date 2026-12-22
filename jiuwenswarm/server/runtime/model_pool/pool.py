@@ -8,6 +8,7 @@ active default), and optionally fail over on quota exhaustion.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 from pathlib import Path
@@ -127,6 +128,27 @@ def infer_provider_for_model(model: str, *, default_provider: str = 'codex') -> 
     return default_provider if default_provider in SUPPORTED_PROVIDERS else 'codex'
 
 
+def is_known_pool_model(model: str) -> bool:
+    """Return True only when ``model`` belongs to the Codex/Gemini CLI model pool."""
+    low = (model or '').strip().lower()
+    if not low:
+        return False
+    if low in {'pool/auto', 'auto'}:
+        return True
+    return low.startswith((
+        'gemini/',
+        'gemini-',
+        'models/gemini',
+        'auto-gemini',
+        'codex/',
+        'codex',
+        'gpt-',
+        'o1',
+        'o3',
+        'o4',
+    ))
+
+
 def strip_provider_prefix(model: str) -> str:
     raw = (model or '').strip()
     for prefix in ('gemini/', 'codex/', 'models/'):
@@ -160,11 +182,36 @@ class ModelPoolService:
         )
         self._codex_quota_status: str = 'unknown'
         self._codex_last_error: str | None = None
+        self._provider_cooldown_until: dict[str, float] = {'codex': 0.0, 'gemini': 0.0}
+
+    @staticmethod
+    def _quota_cooldown_s() -> float:
+        raw = (os.environ.get('FACTORY_POOL_QUOTA_COOLDOWN_S') or '').strip()
+        if raw:
+            try:
+                return max(0.0, float(raw))
+            except ValueError:
+                pass
+        return 300.0
+
+    def _cooldown_remaining_s(self, provider: str) -> int:
+        until = self._provider_cooldown_until.get(provider, 0.0)
+        rem = until - time.monotonic()
+        return max(0, int(round(rem))) if rem > 0 else 0
+
+    def _mark_cooldown(self, provider: str) -> None:
+        cd = self._quota_cooldown_s()
+        if cd > 0:
+            self._provider_cooldown_until[provider] = time.monotonic() + cd
+
+    def _clear_cooldown(self, provider: str) -> None:
+        self._provider_cooldown_until[provider] = 0.0
 
     @staticmethod
     def _derive_bridge_health_url() -> str | None:
         raw = (
-            os.environ.get('FACTORY_AGENT_OPENAI_BASE_URL')
+            os.environ.get('FACTORY_MODEL_POOL_OPENAI_BASE_URL')
+            or os.environ.get('FACTORY_AGENT_OPENAI_BASE_URL')
             or os.environ.get('FACTORY_REVIEW_OPENAI_BASE_URL')
             or ''
         ).strip()
@@ -182,6 +229,8 @@ class ModelPoolService:
 
     def load_routing(self) -> dict[str, Any]:
         data = dict(DEFAULT_ROUTING)
+        if (os.environ.get('FACTORY_BRIDGE_FAILOVER') or '').strip().lower() in {'1', 'true', 'yes'}:
+            data['failover_enabled'] = True
         data['role_models'] = {}
         data['gemini_models'] = list(self._gemini_service.models_list())
         data['gemini_models'] = [m['id'] for m in data['gemini_models']]
@@ -192,7 +241,7 @@ class ModelPoolService:
             or os.environ.get('FACTORY_REVIEW_MODEL')
             or ''
         ).strip()
-        if env_model:
+        if env_model and is_known_pool_model(env_model):
             data['default_model'] = env_model
             data['default_provider'] = infer_provider_for_model(env_model, default_provider='codex')
             if data['default_provider'] == 'codex' and env_model not in data['codex_models']:
@@ -360,6 +409,7 @@ class ModelPoolService:
                     'user_code': raw.get('user_code'),
                     'error': raw.get('error') or self._codex_last_error,
                     'quota_status': self._codex_quota_status,
+                    'cooldown_remaining_s': self._cooldown_remaining_s('codex'),
                     'models': models,
                     'owned_by_bridge': False,
                 }
@@ -399,7 +449,7 @@ class ModelPoolService:
         logged_in = has_auth or bridge_ready
         state = 'cli_missing' if not installed else ('ready' if logged_in else 'signed_out')
         bridge_model = str(bridge_health.get('model') or '').strip() if bridge_health else ''
-        if bridge_model and infer_provider_for_model(bridge_model) == 'codex' and bridge_model not in models:
+        if bridge_model and is_known_pool_model(bridge_model) and infer_provider_for_model(bridge_model) == 'codex' and bridge_model not in models:
             models.insert(0, bridge_model)
 
         return {
@@ -419,6 +469,7 @@ class ModelPoolService:
             'user_code': None,
             'error': self._codex_last_error,
             'quota_status': self._codex_quota_status,
+            'cooldown_remaining_s': self._cooldown_remaining_s('codex'),
             'models': models,
             'owned_by_bridge': bridge_ready,
         }
@@ -431,6 +482,7 @@ class ModelPoolService:
         )
         gemini_models = list(routing.get('gemini_models') or gemini_st.get('models') or DEFAULT_GEMINI_MODELS)
         gemini_st['models'] = gemini_models
+        gemini_st['cooldown_remaining_s'] = self._cooldown_remaining_s('gemini')
 
         merged_models: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -528,7 +580,10 @@ class ModelPoolService:
         if key == 'gemini':
             raw_chosen = (routing.get('gemini_models') or list(DEFAULT_GEMINI_MODELS))[0] if model is None else model
             chosen = validate_model_id(raw_chosen)
-            return await self._gemini_service.test_connection(model=chosen)
+            res = await self._gemini_service.test_connection(model=chosen)
+            if res.get('ok'):
+                self._clear_cooldown('gemini')
+            return res
 
         started = time.monotonic()
         raw_chosen = (routing.get('codex_models') or list(DEFAULT_CODEX_MODELS))[0] if model is None else model
@@ -575,6 +630,9 @@ class ModelPoolService:
                 system='Respond with only the word OK.',
                 timeout_s=15.0,
             )
+            self._codex_quota_status = 'ok'
+            self._codex_last_error = None
+            self._clear_cooldown('codex')
             return {
                 'ok': True,
                 'provider': 'codex',
@@ -641,30 +699,63 @@ class ModelPoolService:
 
         async def _call(target_provider: str, target_model: str) -> dict[str, Any]:
             if target_provider == 'gemini':
-                return await self._gemini_service.invoke_governed(
-                    prompt,
-                    model=target_model,
-                    system=system,
-                    timeout_s=timeout_s,
-                    deny_native_tools=deny_native_tools,
-                )
+                try:
+                    reply = await self._gemini_service.invoke_governed(
+                        prompt,
+                        model=target_model,
+                        system=system,
+                        timeout_s=timeout_s,
+                        deny_native_tools=deny_native_tools,
+                    )
+                    self._clear_cooldown('gemini')
+                    return reply
+                except GeminiCliError as exc:
+                    if exc.code == 'QUOTA_DEPLETED':
+                        self._mark_cooldown('gemini')
+                    raise
             svc = self._get_codex_service()
             try:
-                reply = await svc.invoke_governed(
-                    prompt,
-                    model=target_model,
-                    system=system,
-                    timeout_s=timeout_s,
-                    deny_native_tools=deny_native_tools,
-                )
+                # The built-in Codex governed service enforces tool isolation internally.
+                # Match factory_api for adapters declaring the extra switch. Never retry a
+                # TypeError after dispatch: the provider may already have accepted the turn.
+                options = dict(model=target_model, system=system, timeout_s=timeout_s)
+                if 'deny_native_tools' in inspect.signature(svc.invoke_governed).parameters:
+                    options['deny_native_tools'] = deny_native_tools
+                reply = await svc.invoke_governed(prompt, **options)
                 self._codex_quota_status = 'ok'
                 self._codex_last_error = None
+                self._clear_cooldown('codex')
                 return reply
             except CodexError as exc:
                 self._codex_last_error = str(exc)
                 if str(exc) in {'TURN_FAILED', 'QUOTA_DEPLETED'}:
                     self._codex_quota_status = 'depleted'
+                    self._mark_cooldown('codex')
                 raise
+
+        backup_provider = 'gemini' if provider == 'codex' else 'codex'
+        backup_models = routing.get('gemini_models') if backup_provider == 'gemini' else routing.get('codex_models')
+
+        # If failover is enabled and primary is currently in quota cooldown, bypass hammering
+        # the depleted backend when the backup provider is healthy and ready.
+        if (
+            failover
+            and backup_models
+            and self._cooldown_remaining_s(provider) > 0
+            and self._cooldown_remaining_s(backup_provider) == 0
+        ):
+            backup_model = backup_models[0]
+            try:
+                reply = await _call(backup_provider, backup_model)
+                identity = dict(reply.get('identity') or {})
+                identity['effective'] = backup_model
+                identity['provider'] = backup_provider
+                identity['requested'] = model
+                identity['failover_from'] = provider
+                identity['failover_reason'] = 'cooldown'
+                return {**reply, 'identity': identity}
+            except (CodexError, GeminiCliError):
+                pass  # Fall through to primary attempt if backup is unavailable.
 
         try:
             reply = await _call(provider, effective_model)
@@ -674,11 +765,7 @@ class ModelPoolService:
             identity['requested'] = model
             return {**reply, 'identity': identity}
         except (CodexError, GeminiCliError) as primary_exc:
-            if not failover:
-                raise
-            backup_provider = 'gemini' if provider == 'codex' else 'codex'
-            backup_models = routing.get('gemini_models') if backup_provider == 'gemini' else routing.get('codex_models')
-            if not backup_models:
+            if not failover or not backup_models:
                 raise
             backup_model = backup_models[0]
             try:

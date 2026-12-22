@@ -84,3 +84,13 @@ def test_bridge_concurrency_env_override(monkeypatch):
     monkeypatch.setenv('FACTORY_BRIDGE_CONCURRENCY', '6')
     assert _bridge_concurrency() == 6
     assert _bridge_concurrency(2) == 2
+
+
+def test_message_accepts_gemini_preamble_fenced_json_and_stringified_arguments():
+    payload = 'Calling inspect tool now:\n```json\n{"name": "read_file", "arguments": "{\\"path\\": \\"ggml-cuda.cu\\"}"}\n```'
+    msg, finish = _message(payload, SCHEMAS, None, True, allow_parallel=True)
+    assert finish == 'tool_calls'
+    assert len(msg['tool_calls']) == 1
+    assert msg['tool_calls'][0]['function']['name'] == 'read_file'
+    assert json.loads(msg['tool_calls'][0]['function']['arguments']) == {'path': 'ggml-cuda.cu'}
+
