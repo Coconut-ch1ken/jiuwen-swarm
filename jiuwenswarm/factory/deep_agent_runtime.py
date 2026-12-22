@@ -215,9 +215,11 @@ _TOOL_CALL_500_RECOVERY_HINT = (
     'response/tool-call parsing (commonly caused by embedding a large or multi-line markdown/code '
     'document inside a single JSON tool-call string argument). Keep every JSON tool-call string '
     'argument short and concise (< 1,500 chars) without raw multi-line markdown or code blocks. '
-    'For large reports or maps, write the content to a file inside FACTORY_WORKSPACE first and '
+    'Without a file writer use compact single-paragraph inline JSON and escape quotes and newlines. '
+    'If a file writer is available, write large reports inside FACTORY_WORKSPACE first and '
     'publish it by path with factory.evidence.publish(type="artifact", record={"path": "<file>", '
-    '"media_type": "text/markdown"}), then cite the returned artifact_id.'
+    '"media_type": "text/markdown"}). For node evidence, link the artifact in an observation with '
+    'values.node_id and source_artifacts=[artifact_id], then cite its obs_id in refs.evidence_ids.'
 )
 
 

@@ -324,3 +324,12 @@ def test_actor_source_find_and_digest_checked_edit(owned, tmp_path, monkeypatch)
     assert apply('repair', ref['sha256'], 'new.cpp')['state'] == 'succeeded'
     assert (root/'new.cpp').read_text() == 'reviewed source'
     assert apply('repair', ref['sha256'], 'new.cpp')['state'] != 'succeeded'
+
+
+@pytest.mark.parametrize('path', ['engine/CMakeLists.txt', 'missing', 'src', 'CMakeLists.txt/child'])
+def test_wrong_read_path_explains_checkout_relative_files(owned, path):
+    store, root = owned
+    (root / 'src').mkdir()
+    with pytest.raises(ValueError, match='inspect result.files'):
+        call(store, 'read', path=path)
+    assert call(store, 'read', path='CMakeLists.txt')['text'] == 'project(original)\n'
