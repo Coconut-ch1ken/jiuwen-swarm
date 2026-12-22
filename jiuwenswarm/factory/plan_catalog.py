@@ -66,6 +66,52 @@ def _ontology_slices(folder):
     return sorted(((yaml.safe_load(path.read_text(encoding='utf-8')) or {}).get('slices') or {}).keys())
 
 
+DEFAULT_REGIME = {
+    'axis': None,
+    'memory_regime': 'any',
+    'model_topology': 'any',
+    'exact_parity': None,
+    'requires_opt_in': False,
+}
+
+
+def default_regime() -> dict:
+    return dict(DEFAULT_REGIME)
+
+
+def _normalize_regime(raw) -> dict:
+    regime = dict(DEFAULT_REGIME)
+    if not isinstance(raw, dict):
+        return regime
+    if raw.get('axis') is not None:
+        regime['axis'] = str(raw['axis'])
+    if raw.get('memory_regime') is not None:
+        regime['memory_regime'] = str(raw['memory_regime'])
+    if raw.get('model_topology') is not None:
+        regime['model_topology'] = str(raw['model_topology'])
+    if isinstance(raw.get('exact_parity'), bool):
+        regime['exact_parity'] = raw['exact_parity']
+    if isinstance(raw.get('requires_opt_in'), bool):
+        regime['requires_opt_in'] = raw['requires_opt_in']
+    return regime
+
+
+_REGIMES_SIDECAR = Path(__file__).with_name('cc_regimes.yaml')
+
+
+def _load_sidecar_regimes(digest=None) -> dict[str, dict]:
+    if not _REGIMES_SIDECAR.is_file():
+        return {}
+    raw = _REGIMES_SIDECAR.read_bytes()
+    if digest is not None:
+        digest.update(b'cc_regimes.yaml\0' + raw)
+    data = yaml.safe_load(raw) or {}
+    entries = data.get('regimes') if isinstance(data, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    return {str(cid): spec for cid, spec in entries.items() if isinstance(spec, dict)}
+
+
 def _component(folder):
     """The builder specification of a capsule, or None. One builder component per capsule."""
     found = []
@@ -85,13 +131,15 @@ def _component(folder):
                 base_commit=(spec.get('base') or {}).get('commit'),
                 supported_host=(spec.get('supported') or {}).get('host') or {},
                 activation_env=(spec.get('configuration') or {}).get('env') or {},
-                acceptance_type=(spec.get('acceptance') or {}).get('type')))
+                acceptance_type=(spec.get('acceptance') or {}).get('type'),
+                regime=_normalize_regime(spec.get('regime')) if isinstance(spec.get('regime'), dict) else None))
     return found[0] if len(found) == 1 else None
 
 
 def _read_catalog(roots, qualified=()):
     atlas = _atlas_kinds(roots)
     capsules, seen, digest = {}, {}, hashlib.sha256()
+    sidecar_regimes = _load_sidecar_regimes(digest)
     pins = dict(qualified)
     sources = [(Path(root), None) for root in roots]
     sources.extend((Path(pin['folder']), pin) for _, pin in qualified)
@@ -132,6 +180,12 @@ def _read_catalog(roots, qualified=()):
             builder = bool(component) and 'verify' in capabilities
             # Realizable capsules can own an arm directly: builders (diff) or tool compilers (verify_pack).
             realizable = builder or ('verify_pack' in capabilities)
+            if isinstance(declaration.get('regime'), dict):
+                regime = _normalize_regime(declaration.get('regime'))
+            elif component and isinstance(component.get('regime'), dict):
+                regime = component['regime']
+            else:
+                regime = _normalize_regime(sidecar_regimes.get(declaration['id']))
             capsules[declaration['id']] = dict(
                 id=declaration['id'], version=str(declaration.get('version', '')), folder=manifest.parent.name,
                 path=str(manifest.parent.resolve()),
@@ -140,6 +194,7 @@ def _read_catalog(roots, qualified=()):
                     (c['does'] for c in capabilities.values() if c['does']), ''),
                 capabilities=capabilities, verifiers=verifiers, slices=_ontology_slices(manifest.parent),
                 component=component, builder=builder, realizable=realizable, checker=checker,
+                regime=regime,
                 **({'profile_bindings': declaration['profile_bindings']} if 'profile_bindings' in declaration else {}))
     return dict(capsules=capsules, sha256=digest.hexdigest(), roots=list(roots))
 
@@ -215,7 +270,8 @@ def prompt_view(catalog):
                             changes=capsule['capabilities']['verify']['changes']),
                 verifiers=[capsule['id'] + '.' + v for v in capsule['verifiers']],
                 component=component['name'], touches=component['touches'], slices=capsule['slices'],
-                correctness_obligations=component['correctness_obligations'][:6]))
+                correctness_obligations=component['correctness_obligations'][:6],
+                regime=capsule.get('regime') or default_regime()))
         else:
             entry = dict(id=capsule['id'], kind=capsule['atlas_kind'] or None, summary=capsule['summary'][:200],
                          capabilities={name: c['changes'] for name, c in capsule['capabilities'].items()})
@@ -223,6 +279,9 @@ def prompt_view(catalog):
                 entry['verifiers'] = [capsule['id'] + '.' + v for v in capsule['verifiers']]
             if capsule['slices']:
                 entry['slices'] = capsule['slices']
+            reg = capsule.get('regime')
+            if reg and reg != DEFAULT_REGIME:
+                entry['regime'] = reg
             others.append(entry)
     return json.dumps(dict(builder_capsules=builders, other_capsules=others), ensure_ascii=False, indent=1)
 

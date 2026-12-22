@@ -15,6 +15,7 @@ import {
 import {
   cockpitApi,
   type CockpitModelCatalogPayload,
+  type CockpitModelEntry,
   type ContinuousRunCampaign,
   type ModelProvidersSnapshot,
 } from './cockpitApi';
@@ -28,6 +29,7 @@ import {
   deriveSimpleProgressState,
   extractBestSimpleResult,
   extractRecentSimpleImprovements,
+  matchesSelectedModel,
   type SimpleBudgetPresetId,
   type SimpleOptimizationPlan,
 } from './optimizeModel';
@@ -53,6 +55,36 @@ const QUICK_PROMPTS = [
   'Run a deep optimization on Granite for maximum throughput',
 ];
 
+export function resolvePlanForTargetSwitch(
+  prev: SimpleOptimizationPlan,
+  models: CockpitModelEntry[],
+  nextTarget: HardwareProfileId,
+  goalManuallyEdited = false,
+  targetLabel?: string,
+): SimpleOptimizationPlan {
+  const nextDefault = defaultSimplePlan(models, nextTarget);
+  const currentEntry = models.find((m) => m.model_id === prev.modelId);
+  const isCurrentCompatible = Boolean(
+    currentEntry &&
+      (currentEntry.compatible_targets.length === 0 || currentEntry.compatible_targets.includes(nextTarget)),
+  );
+  const modelId = isCurrentCompatible ? prev.modelId : nextDefault.modelId;
+  const modelLabel = isCurrentCompatible ? (currentEntry?.label ?? prev.modelLabel) : nextDefault.modelLabel;
+  const hwLabel = targetLabel || SIMPLE_HARDWARE_OPTIONS.find((h) => h.id === nextTarget)?.shortLabel || nextTarget;
+  const goal = goalManuallyEdited
+    ? prev.goal
+    : isCurrentCompatible
+      ? `Speed up ${modelLabel} on ${hwLabel} while keeping exact output accuracy.`
+      : nextDefault.goal;
+  return {
+    ...prev,
+    targetProfile: nextTarget,
+    modelId,
+    modelLabel,
+    goal,
+  };
+}
+
 export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: OptimizeMyModelViewProps) {
   const { snapshot, loading, error: snapshotError, refresh } = useCockpitSnapshot();
   const [catalog, setCatalog] = useState<CockpitModelCatalogPayload | null>(null);
@@ -75,6 +107,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
 
   const poolSummary = useMemo(() => activePoolSummary(modelPool), [modelPool]);
   const [modelInitialized, setModelInitialized] = useState(false);
+  const [goalManuallyEdited, setGoalManuallyEdited] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [startFromBest, setStartFromBest] = useState(true);
@@ -215,8 +248,8 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
     [activeCampaign, blockerMessage],
   );
   const bestResult = useMemo(
-    () => extractBestSimpleResult(snapshot, plan.targetProfile),
-    [snapshot, plan.targetProfile],
+    () => extractBestSimpleResult(snapshot, plan.targetProfile, [plan.modelId, plan.modelLabel]),
+    [snapshot, plan.targetProfile, plan.modelId, plan.modelLabel],
   );
   const recentImprovements = useMemo(
     () => extractRecentSimpleImprovements(snapshot, plan.targetProfile, 4),
@@ -224,14 +257,13 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
   );
 
   const handleChangeTarget = (nextTarget: HardwareProfileId) => {
-    const nextDefault = defaultSimplePlan(catalog?.models ?? [], nextTarget);
-    setPlan((prev) => ({
-      ...prev,
-      targetProfile: nextTarget,
-      modelId: nextDefault.modelId,
-      modelLabel: nextDefault.modelLabel,
-      goal: nextDefault.goal,
-    }));
+    const nextHwLabel =
+      (catalog?.targets ?? []).find((t) => t.target_profile === nextTarget)?.short_name ||
+      (catalog?.targets ?? []).find((t) => t.target_profile === nextTarget)?.label ||
+      undefined;
+    setPlan((prev) =>
+      resolvePlanForTargetSwitch(prev, catalog?.models ?? [], nextTarget, goalManuallyEdited, nextHwLabel),
+    );
     setLaunchError(null);
   };
 
@@ -247,6 +279,26 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
     }));
     setLaunchError(null);
   };
+
+  const bestCertifiedParentWinner = useMemo(() => {
+    const progression = snapshot?.cdr_waves?.carryover_progression ?? [];
+    const MANAGED_WINNER_RE = /^gui-wave-crun-[0-9a-f]{12}-iter[1-9]\d*-[1-9]\d*$/;
+    const selectedRefs = [plan.modelId, plan.modelLabel];
+
+    let bestScore = -1;
+    let bestCandidateId: string | null = null;
+    for (const step of progression) {
+      if (!step.best_candidate_id || !MANAGED_WINNER_RE.test(step.best_candidate_id)) continue;
+      if (step.target_profile !== plan.targetProfile) continue;
+      if (typeof step.best_decode_tok_s !== 'number' || step.best_decode_tok_s <= 0) continue;
+      if (!matchesSelectedModel(step.model, selectedRefs)) continue;
+      if (step.best_decode_tok_s > bestScore) {
+        bestScore = step.best_decode_tok_s;
+        bestCandidateId = step.best_candidate_id;
+      }
+    }
+    return bestCandidateId;
+  }, [plan.modelId, plan.modelLabel, plan.targetProfile, snapshot?.cdr_waves?.carryover_progression]);
 
   const handleStartOptimization = async () => {
     if (!plan.goal.trim()) {
@@ -265,7 +317,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
         deliveries_per_run: budget.deliveriesPerRun,
         dimension_shape: budget.dimensionShape,
         carry_over_best: true,
-        initial_parent_winner: startFromBest ? 'latest' : null,
+        initial_parent_winner: startFromBest ? bestCertifiedParentWinner : null,
         model_id: plan.modelId,
         ...(operatorLabel.trim() ? { submitted_by: operatorLabel.trim() } : {}),
       });
@@ -877,7 +929,10 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
               <textarea
                 rows={2}
                 value={plan.goal}
-                onChange={(e) => setPlan((prev) => ({ ...prev, goal: e.target.value }))}
+                onChange={(e) => {
+                  setGoalManuallyEdited(true);
+                  setPlan((prev) => ({ ...prev, goal: e.target.value }));
+                }}
                 data-testid="optimize-goal-input"
                 style={{
                   padding: '9px 11px',
@@ -896,7 +951,10 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                 <button
                   key={q}
                   type="button"
-                  onClick={() => setPlan((prev) => ({ ...prev, goal: q }))}
+                  onClick={() => {
+                    setGoalManuallyEdited(true);
+                    setPlan((prev) => ({ ...prev, goal: q }));
+                  }}
                   style={{
                     border: '1px solid #e2e8f0',
                     background: '#f8fafc',
@@ -951,7 +1009,11 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                   type="button"
                   onClick={() => setStartFromBest(true)}
                   data-testid="optimize-start-best"
-                  title="Build on top of the best previously certified winner for this hardware/model (falls back to stock llama.cpp if none exists)"
+                  title={
+                    bestCertifiedParentWinner
+                      ? `Build on top of the best previously certified winner (${bestCertifiedParentWinner})`
+                      : 'Starts from stock baseline until a certified winner exists'
+                  }
                   style={{
                     padding: '5px 11px',
                     borderRadius: 999,
@@ -981,7 +1043,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                     cursor: 'pointer',
                   }}
                 >
-                  Fresh Stock llama.cpp
+                  Fresh Stock Engine
                 </button>
               </div>
             </div>

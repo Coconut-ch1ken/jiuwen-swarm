@@ -488,6 +488,13 @@ def _is_expert_offload(slot_name, option_name):
     return option_name != 'stock' and EXPERT_OFFLOAD in (slot_name, option_name)
 
 
+def _is_out_of_core(option):
+    if option.name == 'stock':
+        return False
+    traits = option.cdr_traits or ()
+    return 'memory_regime:out_of_core' in traits or 'out_of_core' in traits
+
+
 def screening_option_sha256(slot, option):
     """Identify the sealed option and its slot for reuse of a measured rejection."""
     return digest_of(dict(
@@ -529,7 +536,8 @@ def _eligible_slots(slots, model_fully_resident, *, dimensional=False, screened_
     for slot in slots:
         options = tuple(option for option in slot.options
                         if not (excluded and (slot.name, option.name, screening_option_sha256(slot, option)) in excluded)
-                        and not (model_fully_resident and _is_expert_offload(slot.name, option.name)))
+                        and not (model_fully_resident and (_is_expert_offload(slot.name, option.name)
+                                                           or _is_out_of_core(option))))
         if len(options) != len(slot.options):
             # An excluded option may have supplied the slot's only dimension trait.
             dimension = _slot_dimension(slot) if dimensional else slot.dimension
@@ -1125,6 +1133,7 @@ def plan_dimensional_wave(
     kernel_profile=None, kernel_profile_path=None, profile_bindings=None, release_store=None,
     model_fully_resident: bool | None = None, screened_out=None, screening_context=None,
     target_profile: str | None = None, quality_authority=None, tactic_history=None, base_commit=None, matrix_prediction=None,
+    accept_combo: Callable[[VariantCombo], bool] | None = None,
 ) -> list[VariantCombo]:
     """Plan a bounded Cartesian wave from sealed options on the original source base.
 
@@ -1330,7 +1339,9 @@ def plan_dimensional_wave(
         trait_pruned_count = 0
         ledger_rule_pruned_count = 0
         rejection_samples: list[dict] = []
+        evaluated_count = 0
         for sel in raw_iter:
+            evaluated_count += 1
             combo = VariantCombo(tuple(sorted(sel, key=lambda pair: pair[0].name)))
             ok_traits, trait_problems = validate_combo_traits(combo)
             if not ok_traits:
@@ -1431,6 +1442,23 @@ def plan_dimensional_wave(
         else:
             acquisition = None
         selected.extend(choose(acquisition))
+        if accept_combo is not None:
+            if matrix_prediction is not None:
+                raise ValueError('Composition backfill cannot change a frozen prediction decision')
+            # Reuse native ranking and diversity when rejected choices free slots.
+            accepted = {}
+            while True:
+                for combo in selected:
+                    key = tuple(combo.choices.items())
+                    if key not in accepted:
+                        accepted[key] = accept_combo(combo)
+                if all(accepted[tuple(combo.choices.items())] for combo in selected):
+                    break
+                ranked = [combo for combo in ranked if accepted.get(tuple(combo.choices.items()), True)]
+                selected = [combo for combo in anchors if accepted.get(tuple(combo.choices.items()), True)][:limit]
+                anchor_count = len(selected)
+                budget = limit - anchor_count
+                selected.extend(choose(None))
 
         if telemetry_out is not None:
             score_by_choices = {
@@ -1442,6 +1470,7 @@ def plan_dimensional_wave(
                 **({'prediction': prediction} if prediction is not None else {}),
                 **({'kernel_bottleneck': profile['bottleneck_class']} if priority else {}),
                 'raw_cartesian_count': raw_total,
+                'evaluated_count': evaluated_count,
                 'trait_pruned_count': trait_pruned_count,
                 'ledger_rule_pruned_count': ledger_rule_pruned_count,
                 'pruned_count': pruned_count + memory_pruned_count + history_pruned_count,

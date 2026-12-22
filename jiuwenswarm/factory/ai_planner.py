@@ -66,6 +66,7 @@ RULES = """How to decide (Task-Driven Decoupled Planning):
    - Independent multi-branch, sequential multi-CC, & direct source delivery: a TaskGraph may have ONE or MULTIPLE terminal deliver leaves (each handing off directly to factory.lab_manager), bounded by selection.delivery.min_deliveries..max_deliveries when declared.
      * Sequential multi-CC single lane (e.g. delivery.mode="source_only", min_deliveries=1, max_deliveries=1): chain required source-writing CC builders sequentially (inspect_engine -> integrate_1 -> integrate_2 -> integrate_3 -> deliver) so each later builder consumes the preceding accepted diff output, with NO merge or build_candidate node. Source-only delivery ends at local custody.
      * Independent multi-lane delivery (e.g. 2 or 4 source candidates): branches may share upstream inspect and reuse CCs, ending in distinct deliver_<variant> leaves (optional "branch", "arm", "candidate_id") with no forced merge across independent branches.
+     * Compact combinatorial matrix wave (selection.delivery.matrix_wave=true): do NOT emit max_deliveries parallel deliver_candidate_* leaves (which cause TLC state-space explosion). Instead emit inspect_engine -> 2 to 4 orthogonal integrate_<lane> steps -> a single combine_cdr merge step (id="combine_cdr", kind="merge", cc_hints=["scheduler.select_cdr_wave"], depends_on=[all integrate steps]) -> a single deliver step (depends_on=["combine_cdr"]). Scheduler expands combine_cdr into the campaign's C x D x R deliveries_budget at dispatch.
      * Multi-pack routes without source edits (selection.no_code_change=true with staged_packs): inspect_engine -> per-pack investigate check (using factory.engine_inspector) -> per-pack deliver_<pack> (with "pack" and "arm"), zero source-writing nodes, keeping the reference pack separate.
      * Carry stock_report_ref / shared_stock_policy and preserve default-on + independent opt-out rules declared in the contract.
    - Typical structures (3-9 steps):
@@ -74,7 +75,9 @@ RULES = """How to decide (Task-Driven Decoupled Planning):
      * Independent source candidates: inspect_engine -> [integrate_a (branch="variant_a") -> deliver_a, integrate_b (branch="variant_b") -> deliver_b] (each deliver is a terminal leaf handing off directly to factory.lab_manager).
      * Multi-pack comparison routes: inspect_engine -> [verify_pack_a -> deliver_a (pack="...", arm="..."), verify_pack_b -> deliver_b, verify_pack_c -> deliver_c].
 7. criteria (optional): {"<step id>": ["sentence", ...]} appended to that step's derived criteria.
-8. limits (optional): {"<step id>": {"turns": n, "build_attempts": n, "time_s": n}}; only tighter than defaults in selection.defaults."""
+8. limits (optional): {"<step id>": {"turns": n, "build_attempts": n, "time_s": n}}; only tighter than defaults in selection.defaults.
+9. Respect selection.residency_regime: prefer axis C+R capsules when regime is "resident", and axis D+R capsules when regime is "out_of_core". On open-means waves, give sibling integrate steps distinct axis-aligned feature/parts (e.g., compute vs data vs runtime) so they bind complementary CCs across axes.
+10. When ranking open_means_candidates for short or open-ended prompts, weigh each candidate's prior evidence (state, measured_waves, median_tok_s_delta, best_speedup, build/parity pass rates) and avoid archive or rsi_repair releases."""
 
 
 def _sha(data):
@@ -1723,6 +1726,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
         'plan_id': run.directory.name,
         'contract_sha256': contract_dig,
         'graph_sha256': outputs['graph.json'],
+        'residency_regime': (selection or {}).get('residency_regime'),
         'cc_bindings': cc_bindings,
         'delivery_routes': delivery_routes,
         **({'lifecycle_offers': selection['lifecycle_offers']}
@@ -1765,6 +1769,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
         contract_digest=contract_dig,
         producer=producer,
         consumer=consumer,
+        residency_regime=(selection or {}).get('residency_regime'),
         steps=[n['node_id'] for n in compiled['node_contracts']['nodes']],
         warnings=effective_warnings,
         nodes=len(compiled['node_contracts']['nodes']),
