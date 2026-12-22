@@ -624,6 +624,8 @@ def pending(host, task, node, closing=False):
 
     ``closing``: the node is being marked done now; also require the frozen dispatch binding current and the
     checked candidate unchanged."""
+    if _direct_combine_cdr_receipt(host, task['task_id'], node, node.get('evidence_ids') or ()):
+        return None
     strict = closing or node.get('state') != 'done'
     context, reason = _context(host, task, node, strict)
     if context is None:
@@ -726,6 +728,26 @@ def running_problem(host, task, node):
     return None
 
 
+def _direct_combine_cdr_receipt(host, task_id, node, evidence_ids):
+    """Return the obs_id when a bound combine_cdr node cites a host-verified direct_combine_cdr observation."""
+    from .scheduler_direct import is_direct_cdr_node
+
+    if not is_direct_cdr_node(node) or not evidence_ids or not hasattr(host, 'read'):
+        return None
+    for eid in evidence_ids:
+        try:
+            row = host.read(task_id, eid)
+        except NotFound:
+            continue
+        if (isinstance(row, dict)
+                and row.get('kind') == 'direct_combine_cdr'
+                and (row.get('host_run') or {}).get('by') == 'controller'
+                and (row.get('values') or {}).get('node_id') == node.get('node_id')
+                and int((row.get('values') or {}).get('selected_count') or 0) > 0):
+            return eid
+    return None
+
+
 def gate(host, task_id, before, after):
     """Refuse a patch that marks a checked node done without its passing checks, or sets a preliminary-contracted
     node running without its admitted final."""
@@ -735,6 +757,8 @@ def gate(host, task_id, before, after):
         previous = (before.get(key) or {}).get('state')
         if node['state'] == 'done' and previous != 'done':
             if custody_receipt(host, task, node, node['evidence_ids']):
+                continue
+            if _direct_combine_cdr_receipt(host, task_id, node, node['evidence_ids']):
                 continue
             reason = pending(host, task, node, closing=True)
             if reason:
@@ -810,6 +834,9 @@ def accepted_entries(host, task_id, node, output):
     task = host.get_task(task_id)
     if node['state'] != 'done' or pending(host, task, node):
         raise CheckError(f'Node {node["node_id"]} lacks its current passing checks')
+    if direct_obs := _direct_combine_cdr_receipt(host, task_id, node, node.get('evidence_ids') or ()):
+        return [dict(output=output, obs_id=direct_obs, passed=True, kind='direct_combine_cdr',
+                     node_verdict=direct_obs, cc_signoffs={}, candidate_digest=direct_obs)]
     if 'ccs' in (node.get('check') or {}):
         parts, verdict, _ = _decision_state(host, task_id, node)
         if output not in verdict['candidates']:
