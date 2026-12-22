@@ -525,3 +525,92 @@ def test_codex_pool_matches_real_governed_signature(tmp_path):
     reply = asyncio.run(pool.invoke_governed('check', model='gpt-6.2-sol', system='text only', timeout_s=30))
     assert reply['text'] == 'ok'
     service.invoke_governed.assert_awaited_once_with('check', model='gpt-6.2-sol', system='text only', timeout_s=30)
+
+
+def test_pool_ignores_non_pool_local_models_and_short_circuits_quota_cooldown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Non-pool env models (e.g. qwen3-coder-30b-a3b) must never pollute codex_models, and
+    quota-exhausted primary providers enter cooldown so failover bypasses hammering them."""
+    monkeypatch.setenv('FACTORY_AGENT_MODEL', 'qwen3-coder-30b-a3b')
+    monkeypatch.setenv('FACTORY_BRIDGE_FAILOVER', '1')
+    monkeypatch.setenv('FACTORY_POOL_QUOTA_COOLDOWN_S', '120')
+
+    fake_cli = _make_fake_gemini_cli(
+        tmp_path,
+        """
+import json, sys
+if '--version' in sys.argv:
+    print('0.74.1-cooldown')
+    raise SystemExit(0)
+_ = sys.stdin.read()
+print(json.dumps({
+    'response': '{"content":"served by gemini failover"}',
+    'stats': {'tools': {'totalCalls': 0}, 'models': {'gemini-3.1-pro-preview': {'tokens': {'prompt': 20, 'candidates': 5}}}},
+}))
+""",
+    )
+    gemini_svc = GeminiSubscriptionService(
+        tmp_path / 'pool' / 'gemini-profile',
+        transport=GeminiCliTransport(tmp_path / 'pool' / 'gemini-profile' / 'gemini-home', binary=str(fake_cli)),
+    )
+    asyncio.run(gemini_svc.set_api_key('AIzaSyCooldownTestKey123456'))
+    codex_svc = _FakeCodexService(ready=True, fail_code='TURN_FAILED')
+
+    pool = ModelPoolService(tmp_path / 'pool', codex_service=codex_svc, gemini_service=gemini_svc)
+    routing = pool.load_routing()
+    assert 'qwen3-coder-30b-a3b' not in routing['codex_models']
+    assert routing['default_model'] == 'gpt-6.2-sol'
+    assert routing['failover_enabled'] is True
+
+    # Turn 1: Codex fails with TURN_FAILED -> marks cooldown and fails over to Gemini.
+    r1 = asyncio.run(pool.invoke_governed('turn 1', model='gpt-6.2-sol'))
+    assert r1['identity']['provider'] == 'gemini'
+    assert r1['identity']['failover_from'] == 'codex'
+    assert len(codex_svc.calls) == 1
+
+    # Turn 2: Codex is in cooldown -> routes directly to Gemini without hammering Codex again!
+    r2 = asyncio.run(pool.invoke_governed('turn 2', model='gpt-6.2-sol'))
+    assert r2['identity']['provider'] == 'gemini'
+    assert r2['identity']['failover_from'] == 'codex'
+    assert r2['identity']['failover_reason'] == 'cooldown'
+    assert len(codex_svc.calls) == 1
+
+    snap = asyncio.run(pool.snapshot())
+    assert snap['providers']['codex']['cooldown_remaining_s'] > 0
+    assert snap['providers']['codex']['quota_status'] == 'depleted'
+
+
+def test_worker_environment_reroutes_openai_base_url_to_pool_bridge_when_gemini_selected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Selecting Gemini in Cockpit Settings reroutes worker BASE_URL away from local Qwen (:18769)
+    to the Model Pool bridge (:18768) automatically."""
+    from jiuwenswarm.factory import gui_wave_executor
+
+    pool_root = tmp_path / 'pool'
+    bridge_token = tmp_path / 'bridge.token'
+    bridge_token.write_text('pool-bridge-secret\n', encoding='utf-8')
+
+    monkeypatch.setenv('FACTORY_MODEL_POOL_ROOT', str(pool_root))
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'http://127.0.0.1:18769/v1')
+    monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'http://127.0.0.1:18769/v1')
+    monkeypatch.setenv('FACTORY_AGENT_MODEL', 'qwen3-coder-30b-a3b')
+    monkeypatch.setenv('FACTORY_MODEL_POOL_OPENAI_BASE_URL', 'http://127.0.0.1:18768/v1')
+    monkeypatch.setenv('FACTORY_MODEL_POOL_API_KEY_FILE', str(bridge_token))
+
+    pool = ModelPoolService(pool_root)
+    pool.save_routing({
+        'default_provider': 'gemini',
+        'default_model': 'gemini-3.1-pro-preview',
+    })
+
+    env = gui_wave_executor._worker_environment()
+    assert env['FACTORY_AGENT_MODEL'] == 'gemini-3.1-pro-preview'
+    assert env['FACTORY_AGENT_OPENAI_BASE_URL'] == 'http://127.0.0.1:18768/v1'
+    assert env['FACTORY_REVIEW_OPENAI_BASE_URL'] == 'http://127.0.0.1:18768/v1'
+    assert env['FACTORY_AGENT_API_KEY_FILE'] == str(bridge_token)
+    assert env['FACTORY_REVIEW_API_KEY_FILE'] == str(bridge_token)
+

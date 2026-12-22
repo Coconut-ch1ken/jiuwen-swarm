@@ -9,6 +9,7 @@ from .pool import (
     default_pool_root,
     get_model_pool_service,
     infer_provider_for_model,
+    is_known_pool_model,
     safe_provider_auth_url,
 )
 
@@ -20,5 +21,6 @@ __all__ = [
     'default_pool_root',
     'get_model_pool_service',
     'infer_provider_for_model',
+    'is_known_pool_model',
     'safe_provider_auth_url',
 ]
