@@ -428,13 +428,20 @@ def bound_tool_messages(messages: list[str], limit: int = DEFAULT_TOOL_CONTEXT_C
     return [notice, clamp_tool_message(kept[0], limit=room)], evicted
 
 
-def _format_feedback(feedback: dict[str, Any], *, include_previous_yaml: bool = True) -> str:
+def format_feedback(feedback: dict[str, Any], *, include_previous_yaml: bool = True) -> str:
     errors = str(feedback.get('errors') or '').strip()[:12000]
     body = (
         '## Previous `decision.yaml` failed independent 16-check verification\n'
-        'Fix every finding below and reply with the complete corrected `intent.decision/1` YAML.\n\n'
-        f'Verifier output:\n```\n{errors}\n```'
+        'Fix every finding below and reply with the complete corrected `intent.decision/1` YAML.'
     )
+    if '[FORBIDDEN]' in errors:
+        body += (
+            '\n\nRepair hint for [FORBIDDEN] — remove flagged filenames, extensions, URLs and CLI flags '
+            'from all authored fields, including `statement`, `verdict.rule`, `observed.definition`, '
+            '`arms.settings`, `scope.parts.why` and `open.needs.says`. Use terms such as '
+            '"the pinned inference engine" or "the target model".'
+        )
+    body += f'\n\nVerifier output:\n```\n{errors}\n```'
     if include_previous_yaml and feedback.get('previous_yaml'):
         prev = str(feedback['previous_yaml'])[:16000]
         body += f'\n\nYour previous decision.yaml:\n```yaml\n{prev}\n```'
@@ -469,7 +476,7 @@ def build_prompt(
     if tool_context:
         parts.extend(tool_context)
     if feedback:
-        parts.append(_format_feedback(feedback, include_previous_yaml=True))
+        parts.append(format_feedback(feedback, include_previous_yaml=True))
     return '\n\n'.join(parts)
 
 
@@ -491,7 +498,7 @@ def build_delta_prompt(
         bounded, _ = bound_tool_messages(new_tool_messages, limit=tool_char_limit)
         parts.extend(bounded)
     if feedback:
-        parts.append(_format_feedback(feedback, include_previous_yaml=include_previous_yaml))
+        parts.append(format_feedback(feedback, include_previous_yaml=include_previous_yaml))
     if not parts:
         return 'Continue and reply with the complete `intent.decision/1` YAML document.'
     parts.append('Continue using the pinned instructions and packet already in this session.')

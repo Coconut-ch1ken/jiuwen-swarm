@@ -20,8 +20,8 @@ Upstream TaskInput (factory.task-input/1)
   │   - Hard filters (H1-H4), soft features (F1-F4), hardware risks, interference, M1/M2/M3
   │   - Full Capability Capsules catalog (56 cc.yaml manifests / 64 atlas-names entries)
   ▼
-[2] Governed LLM Turn (ai_planner.codex_invoke -> Plan IR factory.plan-ir/1)
-  │   - Autonomously selects capsules + designs TaskGraph `steps` & bound CCs (up to 3 rounds)
+[2] Governed LLM Turn (ai_planner.default_model_invoke -> Plan IR factory.plan-ir/1)
+  │   - Autonomously selects capsules + designs TaskGraph `steps` & bound CCs (five rounds by default)
   ▼
 [3] Deterministic Compiler (plan_compile.compile_plan -> factory.node-contracts/1 + factory.plan/1)
   │
@@ -101,9 +101,9 @@ All mutating `POST` routes enforce same-origin checks (`check_origin`, permittin
 | `GET /api/factory/planner/ablation/report.html` | Serves full standalone ablation HTML report. |
 | `POST /api/factory/planner/ablation/run` | Starts live background re-run of `run_ablation.py` + `report_gen.py` (`202 Accepted`). |
 
-### 4.3 Internal Codex + TLC Execution Flow
+### 4.3 Planner rounds and TLC verification
 1. `ai_planner.synthesize` checks `tla_check.tools()` (`FACTORY_JAVA` / `java` and `FACTORY_TLA2TOOLS` / `third_party/tlaplus/tla2tools.jar`) *before* invoking any LLM.
-2. Each round (up to `ROUNDS = 3`) calls `ai_planner.codex_invoke` -> `jiuwenswarm.server.runtime.codex_subscription.service.get_service().invoke_governed(prompt, system=SYSTEM, timeout_s=600)` (tool-free, single-turn).
+2. Each synthesis or resume allows five rounds by default. Set `FACTORY_PLANNER_MAX_ROUNDS` to change the budget. The planner clamps integers to 1–15 and falls back to five for invalid values. An explicit `rounds` argument takes precedence. By default each round calls the configured OpenAI-compatible planner endpoint through OpenJiuwen with tools disabled and a 600-second timeout.
 3. Reply JSON (`factory.plan-ir/1`) is validated by `plan_ir.problems`, compiled by `plan_compile.compile_plan`, checked by `plan_checks.run` (bridged M1 + M2), rendered via `tla_graph.render_graph_tla`, and model-checked in two runs (`safety` + `delivery`) by `tla_check.check_graph_tla`. Failures feed back to the next round.
 4. On pass, `_accept` runs `graph_preview` (`planner.plan_for_task`), writes `contract.json`, `plan.json`, `graph.json` (with `execution_model` and `verification`), `verification.json`, `task.json`, `ir.json`, `derivation.json`, and `plan-record.json`. Downstream live intake uses `scheduler_handoff` to verify the stored bundle against `plan-record.json` before seeding the task.
 

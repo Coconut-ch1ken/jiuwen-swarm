@@ -6,10 +6,19 @@ from pathlib import Path
 
 import pytest
 
-from jiuwenswarm.factory.gui_wave_executor import _objective_model_display
+from jiuwenswarm.factory.gui_wave_executor import _build_objective, _objective_model_display
 
 ROOT = Path(__file__).resolve().parents[2]
 SO_TOOLS = ROOT / 'system-ontology' / 'tools'
+
+
+@pytest.mark.parametrize('prompt', ['Improve throughput.', 'Keep compatibility with llama.cpp.'])
+def test_objective_preserves_prompt_without_injecting_engine_name(prompt):
+    objective = _build_objective({'prompt': prompt}, model_display='Granite')
+    assert objective.startswith(prompt)
+    instructions = objective[len(prompt):]
+    assert 'llama.cpp' not in instructions
+    assert 'exact greedy parity' in instructions
 
 
 def test_objective_model_display_prefers_target_document_subject_model():

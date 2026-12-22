@@ -10,7 +10,9 @@
 3. The host deterministically compiles those steps into ``factory.node-contracts/1``
    and ``factory.plan/1`` (``plan_compile``), binding ``obligations``, ``measurement``,
    typed ports, verifiers, authority ceilings and limits.
-4. Two internal verification layers prove the result, with up to 3 feedback rounds:
+4. Two internal verification layers check each proposal. The planner allows five rounds by
+   default per synthesis or resume. Set ``FACTORY_PLANNER_MAX_ROUNDS`` to choose 1–15 rounds.
+   Explicit ``rounds`` arguments take precedence.
    * static checks: ``node_contract.problems``, ``planner.check_plan``, bridged M1 + M2 ``plan_checks``;
    * formal model checking: TLC explores every interleaving under ``tla/TaskGraphExec.tla``.
 
@@ -44,8 +46,8 @@ PLAN_ID = re.compile(r'^plan-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$')
 
 
 def configured_max_rounds(default: int = ROUNDS) -> int:
-    """Resolve Planner synthesis round budget from FACTORY_PLANNER_MAX_ROUNDS (clamped 1..15)."""
-    raw = (os.environ.get('FACTORY_PLANNER_MAX_ROUNDS') or '').strip()
+    """Clamp the configured round budget to the supported range."""
+    raw = os.environ.get('FACTORY_PLANNER_MAX_ROUNDS', '').strip()
     if not raw:
         return default
     try:
@@ -53,6 +55,7 @@ def configured_max_rounds(default: int = ROUNDS) -> int:
     except ValueError:
         return default
     return max(1, min(MAX_ROUNDS_CAP, parsed))
+
 
 SYSTEM = """You are the planner of a software factory that optimizes inference engines.
 The host analyzes the TaskInput (intent.contract/2 YAML) against the live CC Library, resolves
@@ -253,7 +256,8 @@ class PlanningRun:
 
     def __init__(self, directory, *, rounds: int | None = None):
         self.directory = Path(directory)
-        self.status = dict(state='pending', round=0, rounds=configured_max_rounds() if rounds is None else rounds, created=time.time())
+        budget = configured_max_rounds() if rounds is None else rounds
+        self.status = dict(state='pending', round=0, rounds=budget, created=time.time())
 
     @classmethod
     def load(cls, directory):

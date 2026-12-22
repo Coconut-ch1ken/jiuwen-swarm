@@ -1047,7 +1047,34 @@ def test_deterministic_obligation_assembly_and_negative_controls(tmp_path: Path)
     assert ai_planner.admit_contract(pol_con)["admitted"] is True
 
 
-def test_bluezone_source_only_fixture_prose_aims_at_and_unit_scaling(tmp_path: Path):
+def test_declare_inventory_dependency_serialization():
+    decision = {
+        "schema": "intent.decision/1",
+        "request_id": "inventory",
+        "obligations": [
+            {"id": "O1", "from": {"origin": "kind", "item": "DECLARE"}, "depends_on": ["N-desc"]},
+            {"id": "O2", "from": {"origin": "kind", "item": "IMPLEMENT"}, "depends_on": ["O1", "N-local-diff"]},
+        ],
+    }
+    text, parsed, _, error = intent_compiler.parse_decision_reply(
+        req.dump_yaml(decision), inventory_matches_pinned=True
+    )
+    assert not error and yaml.safe_load(text) == parsed
+    assert parsed["request_id"] == "inventory"
+    # The schema requires at least one entry whenever depends_on is present.
+    assert "depends_on" not in parsed["obligations"][0]
+    assert parsed["obligations"][1]["depends_on"] == ["O1", "N-local-diff"]
+
+
+@pytest.mark.parametrize(("suffix", "revision", "authored_need"), [
+    (".git", STOCK_REV, True),
+    ("", STOCK_REV, False),
+    (".git", "1" * 40, False),
+    (".git", "1" * 40, True),
+])
+def test_bluezone_source_only_fixture_prose_aims_at_and_unit_scaling(
+    tmp_path: Path, suffix: str, revision: str, authored_need: bool
+):
     """Ensure M2's bluezone-sm89 target + prose aims_at alongside requirements passes check_core and MiB->GB scaling."""
     import asyncio
 
@@ -1059,6 +1086,9 @@ def test_bluezone_source_only_fixture_prose_aims_at_and_unit_scaling(tmp_path: P
         meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
         dec = _load_yaml(fixture)
         dec["request_id"] = meta["request_id"]
+        if not authored_need:
+            declare = next(o for o in dec["obligations"] if o["from"].get("item") == "DECLARE")
+            declare["depends_on"].remove("N-desc")
         # Confirm fixture combines requirements list with prose aims_at (regression guard)
         assert dec["objective"]["in_target_terms"].get("requirements") == ["c-decode"]
         assert " " in str(dec["objective"]["in_target_terms"].get("aims_at") or "")
@@ -1070,7 +1100,7 @@ def test_bluezone_source_only_fixture_prose_aims_at_and_unit_scaling(tmp_path: P
         "intent": {"goal": "Optimize Granite 4.0 H Tiny on bluezone-sm89. Keep Q2_K and f16 KV.", "kind_hint": "improve"},
         "anchors": {
             "target_spec": "bluezone-sm89",
-            "engine": {"repository": "https://github.com/ggml-org/llama.cpp.git", "revision": STOCK_REV},
+            "engine": {"repository": "https://github.com/ggml-org/llama.cpp" + suffix, "revision": revision},
         },
     }
     status = asyncio.run(
@@ -1082,11 +1112,18 @@ def test_bluezone_source_only_fixture_prose_aims_at_and_unit_scaling(tmp_path: P
             delivery_mode="source_only",
             delivery_count=1,
             invoke=invoke,
+            rounds=1,
         )
     )
     assert status["state"] == "succeeded", status
     raw = (run_dir / "contract.yaml").read_text(encoding="utf-8")
     doc = yaml.safe_load(raw)
+    fresh = revision == STOCK_REV
+    assert _load_yaml(run_dir / "ground.yaml")["subject"]["engine"]["inventory_matches_pinned"] is fresh
+    for record in (_load_yaml(run_dir / "decision.yaml"), doc):
+        declare = next(o for o in record["obligations"] if o["from"].get("item") == "DECLARE")
+        assert declare["depends_on"] == (["O1"] if fresh else ["O1", "N-desc"])
+    assert any(n["id"] == "N-desc" for n in doc["open"]["needs"]) == (not fresh)
     adm = ai_planner.admit_contract(doc, raw_contract_yaml=raw, expected_contract_digest=status["contract_sha256"])
     assert adm["admitted"] is True, adm
     plat = doc["subject"]["machine"]["platform"]

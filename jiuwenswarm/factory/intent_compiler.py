@@ -169,7 +169,10 @@ obligations:
   run starts from stock, use the stock arm as the candidate source base.
 - Every item in `obligations` MUST include `judged_by` (and `observe` when required by its form).
 - Never repeat an `inspect_types` tool call for types already shown in the prompt; output the complete `intent.decision/1` YAML document directly.
-- NEVER write source/script/model filenames or extensions (e.g. `*.cpp`, `*.cu`, `*.py`, `*.sh`, `*.gguf`, `*.safetensors`, `*.rs`), repo names, URLs, or CLI flags (`-m`, `--flag`) in ANY authored field (`obligations.*.statement`, `verdict.rule`, `deliverable.named`, `arms.settings`, `recorded_settings`, `observed.definition`, `scope.parts.why`, `open.needs.says`), even if they appear in the request or grounding repository URL; use conceptual/capability terms such as "the pinned inference engine", "the baseline build", or "the target model" instead.
+- Keep source, script and model filenames, file extensions, repository names, URLs and command-line flags
+  out of every authored field, including `statement`, `verdict.rule`, `deliverable.named`, `arms.settings`,
+  `recorded_settings`, `observed.definition`, `scope.parts.why` and `open.needs.says`. Use descriptions
+  such as "the pinned inference engine", "the baseline build" or "the target model". Preserve required verbatim quotes.
 - When `verify` reports `[SOURCE]` or `[COVER]` findings, copy the exact verbatim strings from the `intent_compile.py type` definitions and ensure every target requirement (including `opt_in_default_off`) is either observed or listed in `not_observed`.
 - Reply with the decision in a YAML fence, or one JSON/YAML tool request per turn:
   {"inspect_types": ["id1", "id2"]} for verbatim node type definitions.
@@ -1091,24 +1094,7 @@ def build_prompt(
     if tool_context:
         parts.extend(tool_context)
     if feedback:
-        errors_text = str(feedback.get('errors') or '').strip()[:12000]
-        forbidden_hint = (
-            '\n\nRepair hint for [FORBIDDEN]: remove EVERY occurrence of any flagged filename, file extension, '
-            'URL, or CLI flag across ALL authored fields (including `verdict.rule`, `statement`, '
-            '`observed.definition`, `arms.settings`, `scope.parts.why`, and `open.needs.says`) and replace '
-            'it with a conceptual phrase such as "the pinned inference engine" or "the target model".'
-            if '[FORBIDDEN]' in errors_text else ''
-        )
-        parts.append(
-            '## Previous `decision.yaml` failed independent 16-check verification — DO NOT repeat the same YAML; directly fix every error listed below\n'
-            'Fix every finding below and reply with the complete corrected `intent.decision/1` YAML.'
-            + forbidden_hint
-            + '\n\nVerifier output:\n```\n' + errors_text + '\n```'
-            + (
-                '\n\nYour previous decision.yaml:\n```yaml\n' + str(feedback['previous_yaml'])[:16000] + '\n```'
-                if feedback.get('previous_yaml') else ''
-            )
-        )
+        parts.append(intent_prompt.format_feedback(feedback))
     return '\n\n'.join(parts)
 
 
@@ -1144,62 +1130,48 @@ def _reply_body(text: str) -> str:
     return body
 
 
-def _quote_unquoted_colon_scalar_at_line(yaml_text: str, line_index: int) -> str | None:
-    """Surgically quote ONLY the failing plain single-line `key: value` scalar at `line_index`.
-
-    Skips lines with inline YAML comments (` #`), quoted scalars, block scalars, or flow structures
-    so valid or ambiguous YAML lines are never silently mutated.
-    """
-    lines = yaml_text.splitlines()
-    if not (0 <= line_index < len(lines)):
-        return None
-    line = lines[line_index]
-    m = re.match(r'^(\s*(?:-\s+)?[A-Za-z0-9_.-]+:\s+)(.+)$', line)
-    if not m:
-        return None
-    prefix, val = m.group(1), m.group(2)
-    stripped = val.strip()
-    if (
-        not stripped
-        or stripped[0] in ('"', "'", '[', '{', '|', '>', '&', '*', '!')
-        or ' #' in stripped
-        or '{' in stripped
-        or '[' in stripped
-        or (': ' not in stripped and not stripped.endswith(':'))
-    ):
-        return None
-    lines[line_index] = f'{prefix}{json.dumps(stripped)}'
-    return '\n'.join(lines)
+# Only unambiguous prose keys can be repaired without changing the decision structure.
+_COLON_PROSE_FIELDS = frozenset({
+    'aims_at', 'because_quote', 'definition', 'description', 'instrument', 'is', 'named',
+    'observe', 'observed_by', 'rationale', 'rule', 'rule_once_decided', 'settings', 'statement',
+    'summary', 'why',
+})
 
 
-def _safe_load_with_colon_repair(yaml_text: str) -> tuple[Any, str]:
-    """Load YAML strictly first; on `mapping values are not allowed here`, surgically quote only the failing line(s)."""
-    current = yaml_text
+def _load_decision_yaml(text: str) -> Any:
+    """Retry a misplaced colon in plain prose. Leave ambiguous input for the next model round."""
     for _ in range(8):
         try:
-            return yaml.safe_load(current), current
-        except yaml.YAMLError as exc:
-            if 'mapping values are not allowed here' not in str(exc):
+            return yaml.safe_load(text)
+        except yaml.scanner.ScannerError as exc:
+            mark = exc.problem_mark
+            if exc.problem != 'mapping values are not allowed here' or mark is None:
                 raise
-            mark = getattr(exc, 'problem_mark', None)
-            line_idx = getattr(mark, 'line', None)
-            if not isinstance(line_idx, int):
+            lines = text.splitlines()
+            if not 0 <= mark.line < len(lines):
                 raise
-            repaired = _quote_unquoted_colon_scalar_at_line(current, line_idx)
-            if repaired is None or repaired == current:
+            match = re.fullmatch(r'( *(?:- +)?(\w+): +)(.+)', lines[mark.line])
+            if not match or match[2] not in _COLON_PROSE_FIELDS:
                 raise
-            current = repaired
-    return yaml.safe_load(current), current
+            value = match[3].strip()
+            if (not value or value[0] in '"\'|>&*!#' or re.search(r'\s#|[\[{]', value)
+                    or (': ' not in value and not value.endswith(':'))):
+                raise
+            lines[mark.line] = match[1] + json.dumps(value, ensure_ascii=False)
+            text = '\n'.join(lines)
+    return yaml.safe_load(text)
 
 
-def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, list[str] | None, str | None]:
+def parse_decision_reply(
+    text: str, *, inventory_matches_pinned: bool = False,
+) -> tuple[str | None, dict[str, Any] | None, list[str] | None, str | None]:
     """Return (decision YAML, decision mapping, type lookup, error)."""
     candidate = _reply_body(text)
     if not candidate:
         return None, None, None, 'empty model reply'
     yaml_text = _quote_yaml11_arms(candidate)
     try:
-        parsed, yaml_text = _safe_load_with_colon_repair(yaml_text)
+        parsed = _load_decision_yaml(yaml_text)
     except yaml.YAMLError as exc:
         return None, None, None, f'invalid YAML syntax: {exc}'
     if not isinstance(parsed, dict):
@@ -1208,6 +1180,15 @@ def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, 
         req_types = [str(x).strip() for x in parsed['inspect_types'] if str(x).strip()]
         if req_types:
             return None, None, req_types, None
+    # A syntactically valid reply can still have the wrong shape for normalization or inspection.
+    for key in ('objective', 'scope', 'arms'):
+        if key in parsed and not isinstance(parsed[key], dict):
+            return None, None, None, f'{key} must be a mapping'
+    for key, value in (('scope.parts', parsed.get('scope', {}).get('parts', [])),
+                       ('arms.list', parsed.get('arms', {}).get('list', [])),
+                       ('obligations', parsed.get('obligations', []))):
+        if not isinstance(value, list):
+            return None, None, None, f'{key} must be a list'
     # Normalize structural invariants that local models frequently violate:
     # 1) `role: relied_on` parts must not carry `change` or `stays`
     # 2) `objective.kind == 'improve'` cannot pre-name `role: changed` parts
@@ -1258,10 +1239,17 @@ def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, 
                 deliv.setdefault('kind', 'evidence')
                 deliv['per_arm'] = True
             if isinstance(src, dict) and src.get('origin') == 'kind' and src.get('item') == 'DECLARE':
-                deps = list(ob.get('depends_on') or [])
-                if 'N-desc' not in deps:
+                # The assembler defines N-desc only for stale inventory. Without grounding, keep it.
+                deps = ob.get('depends_on', [])
+                if not isinstance(deps, list):
+                    continue  # Leave malformed dependencies to schema validation.
+                deps = [dep for dep in deps if dep != 'N-desc']
+                if not inventory_matches_pinned:
                     deps.append('N-desc')
+                if deps:
                     ob['depends_on'] = deps
+                else:
+                    ob.pop('depends_on', None)
     yaml_text = yaml.safe_dump(parsed, sort_keys=False, allow_unicode=True)
     if parsed.get('schema') != 'intent.decision/1':
         return None, None, None, 'decision YAML must have `schema: intent.decision/1`'
@@ -3211,6 +3199,9 @@ async def compile_intent(
                 telemetry=tracker.summary(),
             )
         ground_doc = raw_ground or {}
+        subject = ground_doc.get('subject')
+        engine = subject.get('engine') if isinstance(subject, dict) else None
+        inventory_matches_pinned = isinstance(engine, dict) and engine.get('inventory_matches_pinned') is True
         ground_open = ground_doc.get('open') if isinstance(ground_doc.get('open'), dict) else {}
         run.emit(
             'intent.grounded',
@@ -3371,7 +3362,9 @@ async def compile_intent(
                     _write(folder / ('reply.txt' if turn == 0 else f'reply-{turn}.txt'), reply_text)
                     action = _tool_action(reply_text)
                     if not action:
-                        dec_yaml, dec_doc, _, parse_err = parse_decision_reply(reply_text)
+                        dec_yaml, dec_doc, _, parse_err = parse_decision_reply(
+                            reply_text, inventory_matches_pinned=inventory_matches_pinned,
+                        )
                         break
                     if turn == MAX_TOOL_TURNS_PER_ROUND:
                         dec_yaml, dec_doc, parse_err = None, None, 'Tool turn limit reached. Return a decision.'

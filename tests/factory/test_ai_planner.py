@@ -704,6 +704,23 @@ def test_autonomous_steps_custom_cc_binding_and_validation(tmp_path):
     assert any('lab_manager' in p for p in plan_ir.problems(bad_post_build, sel))
 
 
+@pytest.mark.parametrize('options,expected', [({}, 2), ({'rounds': 1}, 1)])
+def test_synthesis_honors_configured_rounds_and_explicit_override(tmp_path, monkeypatch, options, expected):
+    monkeypatch.setenv('FACTORY_PLANNER_MAX_ROUNDS', '2')
+    # Malformed replies stop at parsing. Only the initial tool discovery needs a fixture.
+    monkeypatch.setattr(tla_check, 'tools', lambda: (None, tla_check.SPEC))
+    calls = 0
+
+    async def malformed(prompt, system):
+        nonlocal calls
+        calls += 1
+        return {'text': 'invalid plan'}
+
+    status = asyncio.run(ai_planner.synthesize(standalone_task_input(), tmp_path, invoke=malformed, **options))
+    assert status['state'] == 'failed'
+    assert calls == status['round'] == status['rounds'] == expected
+
+
 def test_synthesize_feedback_loop_tlc_and_replay(tmp_path):
     """Round 1 misses preflight -> rejected by IR; Round 2 fixes it -> proven by TLC and replayable."""
     task_input = standalone_task_input()
