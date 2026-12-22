@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from xml.etree import ElementTree
 
 import yaml
@@ -189,6 +190,74 @@ def campaign_report(directory, campaign_id, digest):
     return path
 
 
+def _is_pool_managed_model(model: str) -> bool:
+    low = (model or '').strip().lower()
+    if not low:
+        return False
+    return low in {'pool/auto', 'auto'} or low.startswith((
+        'gemini-',
+        'gemini/',
+        'models/gemini',
+        'auto-gemini',
+        'gpt-',
+        'o1',
+        'o3',
+        'o4',
+        'codex/',
+        'codex',
+    ))
+
+
+def _discover_model_pool_bridge(env: dict[str, str]) -> tuple[str, str | None] | None:
+    """Locate the local multi-provider Model Pool bridge URL + token file when running."""
+    explicit_url = (env.get('FACTORY_MODEL_POOL_OPENAI_BASE_URL') or '').strip()
+    explicit_key_file = (env.get('FACTORY_MODEL_POOL_API_KEY_FILE') or '').strip() or None
+    if explicit_url:
+        return explicit_url.rstrip('/'), explicit_key_file
+
+    default_url = 'http://127.0.0.1:18768/v1'
+    default_token_file = Path.home() / '.local' / 'share' / 'rsidemo' / 'operations' / 'studio-model' / 'bridge.token'
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:18768/healthz', timeout=0.6) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode('utf-8'))
+                if isinstance(payload, dict) and 'gemini' in (payload.get('providers') or ()):
+                    token_path = str(default_token_file) if default_token_file.is_file() else None
+                    return default_url, token_path
+    except Exception:
+        return None
+    return None
+
+
+def _apply_model_pool_bridge_route(env: dict[str, str]) -> None:
+    """When Cockpit Settings selects a Codex/Gemini pool model, ensure workers hit the pool bridge."""
+    selected = (env.get('FACTORY_AGENT_MODEL') or env.get('FACTORY_ACTOR_MODEL') or '').strip()
+    if not _is_pool_managed_model(selected):
+        return
+    bridge = _discover_model_pool_bridge(env)
+    if bridge is None:
+        return
+    bridge_url, token_file = bridge
+    for url_key in (
+        'FACTORY_AGENT_OPENAI_BASE_URL',
+        'FACTORY_REVIEW_OPENAI_BASE_URL',
+    ):
+        env[url_key] = bridge_url
+    for opt_url_key in (
+        'FACTORY_INTENT_OPENAI_BASE_URL',
+        'FACTORY_PLANNER_OPENAI_BASE_URL',
+        'FACTORY_SCHEDULER_OPENAI_BASE_URL',
+        'FACTORY_ACTOR_OPENAI_BASE_URL',
+    ):
+        if env.get(opt_url_key):
+            env[opt_url_key] = bridge_url
+    if token_file:
+        env['FACTORY_AGENT_API_KEY_FILE'] = token_file
+        env['FACTORY_REVIEW_API_KEY_FILE'] = token_file
+        env.pop('FACTORY_AGENT_API_KEY', None)
+        env.pop('FACTORY_REVIEW_API_KEY', None)
+
+
 def _pool_routing_model_overrides() -> dict[str, str]:
     """Read user-selected active model routing from Cockpit Settings (routing.json) when present."""
     try:
@@ -272,15 +341,23 @@ def _worker_environment(*, fresh=False, release=False, model_snapshot=None):
     env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
     env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
     if not (fresh or release):
+        applied_pool_routing = False
         if isinstance(model_snapshot, dict) and isinstance(model_snapshot.get('env'), dict):
             frozen_env = {
                 str(k): str(v).strip()
                 for k, v in model_snapshot['env'].items()
                 if str(k).startswith('FACTORY_') and str(k).endswith('_MODEL') and str(v or '').strip()
             }
-            env.update(frozen_env)
+            if frozen_env:
+                env.update(frozen_env)
+                applied_pool_routing = True
         else:
-            env.update(_pool_routing_model_overrides())
+            pool_overrides = _pool_routing_model_overrides()
+            if pool_overrides:
+                env.update(pool_overrides)
+                applied_pool_routing = True
+        if applied_pool_routing:
+            _apply_model_pool_bridge_route(env)
     return env
 
 
