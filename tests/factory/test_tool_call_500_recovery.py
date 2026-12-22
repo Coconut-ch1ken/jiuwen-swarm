@@ -83,10 +83,19 @@ async def test_transport_retry_model_does_not_inject_hint_on_503_or_timeout(monk
 
 
 def test_is_server_500_error_detects_stringified_openjiuwen_error():
-    err = RuntimeError(
+    class _FakeOpenJiuwenBaseError(Exception):
+        pass
+    _FakeOpenJiuwenBaseError.__module__ = 'openjiuwen.core.common.exception.errors'
+
+    err = _FakeOpenJiuwenBaseError(
         '[181001] model call failed, reason: openAI API async invoke error: '
         'InternalServerError: Error code: 500 - Failed to parse tool call arguments as JSON: '
         '[json.exception.parse_error.101]'
     )
     assert transport.is_server_500_error(err) is True
     assert transport.is_transient_transport(err) is True
+
+    # Arbitrary application exceptions merely quoting an error log string must NOT be misclassified as HTTP 500.
+    app_err = ValueError('log line mentioned Error code: 500 in test output')
+    assert transport.is_server_500_error(app_err) is False
+    assert transport.is_transient_transport(app_err) is False

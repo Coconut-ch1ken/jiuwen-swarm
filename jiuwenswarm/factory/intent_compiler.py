@@ -1128,23 +1128,52 @@ def _reply_body(text: str) -> str:
     return body
 
 
-def _quote_unquoted_colon_scalars(yaml_text: str) -> str:
-    """Fallback YAML repair: quote plain single-line `key: value` scalars that contain `: ` (e.g. verbatim quotes)."""
-    fixed_lines: list[str] = []
-    for line in yaml_text.splitlines():
-        m = re.match(r'^(\s*(?:-\s+)?[A-Za-z0-9_.-]+:\s+)(.+)$', line)
-        if m:
-            prefix, val = m.group(1), m.group(2)
-            stripped = val.strip()
-            if (
-                stripped
-                and stripped[0] not in ('"', "'", '[', '{', '|', '>', '&', '*', '!')
-                and (': ' in stripped or stripped.endswith(':'))
-            ):
-                fixed_lines.append(f'{prefix}{json.dumps(stripped)}')
-                continue
-        fixed_lines.append(line)
-    return '\n'.join(fixed_lines)
+def _quote_unquoted_colon_scalar_at_line(yaml_text: str, line_index: int) -> str | None:
+    """Surgically quote ONLY the failing plain single-line `key: value` scalar at `line_index`.
+
+    Skips lines with inline YAML comments (` #`), quoted scalars, block scalars, or flow structures
+    so valid or ambiguous YAML lines are never silently mutated.
+    """
+    lines = yaml_text.splitlines()
+    if not (0 <= line_index < len(lines)):
+        return None
+    line = lines[line_index]
+    m = re.match(r'^(\s*(?:-\s+)?[A-Za-z0-9_.-]+:\s+)(.+)$', line)
+    if not m:
+        return None
+    prefix, val = m.group(1), m.group(2)
+    stripped = val.strip()
+    if (
+        not stripped
+        or stripped[0] in ('"', "'", '[', '{', '|', '>', '&', '*', '!')
+        or ' #' in stripped
+        or '{' in stripped
+        or '[' in stripped
+        or (': ' not in stripped and not stripped.endswith(':'))
+    ):
+        return None
+    lines[line_index] = f'{prefix}{json.dumps(stripped)}'
+    return '\n'.join(lines)
+
+
+def _safe_load_with_colon_repair(yaml_text: str) -> tuple[Any, str]:
+    """Load YAML strictly first; on `mapping values are not allowed here`, surgically quote only the failing line(s)."""
+    current = yaml_text
+    for _ in range(8):
+        try:
+            return yaml.safe_load(current), current
+        except yaml.YAMLError as exc:
+            if 'mapping values are not allowed here' not in str(exc):
+                raise
+            mark = getattr(exc, 'problem_mark', None)
+            line_idx = getattr(mark, 'line', None)
+            if not isinstance(line_idx, int):
+                raise
+            repaired = _quote_unquoted_colon_scalar_at_line(current, line_idx)
+            if repaired is None or repaired == current:
+                raise
+            current = repaired
+    return yaml.safe_load(current), current
 
 
 def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, list[str] | None, str | None]:
@@ -1154,17 +1183,9 @@ def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, 
         return None, None, None, 'empty model reply'
     yaml_text = _quote_yaml11_arms(candidate)
     try:
-        parsed = yaml.safe_load(yaml_text)
+        parsed, yaml_text = _safe_load_with_colon_repair(yaml_text)
     except yaml.YAMLError as exc:
-        repaired = _quote_unquoted_colon_scalars(yaml_text)
-        if repaired != yaml_text:
-            try:
-                parsed = yaml.safe_load(repaired)
-                yaml_text = repaired
-            except yaml.YAMLError:
-                return None, None, None, f'invalid YAML syntax: {exc}'
-        else:
-            return None, None, None, f'invalid YAML syntax: {exc}'
+        return None, None, None, f'invalid YAML syntax: {exc}'
     if not isinstance(parsed, dict):
         return None, None, None, 'reply is not a YAML mapping'
     if isinstance(parsed.get('inspect_types'), list) and 'schema' not in parsed:

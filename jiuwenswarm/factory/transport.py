@@ -15,6 +15,12 @@ class TransientTransportError(RuntimeError):
     """A model call exhausted its transport retry budget."""
 
 
+def _is_provider_wrapper_error(exc) -> bool:
+    """Return True only for OpenJiuwen / OpenAI / httpx provider-adapter exceptions (not arbitrary app errors)."""
+    mod = type(exc).__module__ or ''
+    return mod.startswith(('openjiuwen', 'openai', 'httpx'))
+
+
 def is_server_500_error(exc):
     """Return True when an exception chain carries an HTTP 500 server error (e.g. tool-call parse 500)."""
     seen = set()
@@ -36,9 +42,10 @@ def is_server_500_error(exc):
             if status_attr == 500:
                 return True
             continue
-        msg = str(cur)
-        if 'Error code: 500' in msg or 'Failed to parse tool call' in msg:
-            return True
+        if _is_provider_wrapper_error(cur):
+            msg = str(cur)
+            if 'Error code: 500' in msg or 'Failed to parse tool call' in msg:
+                return True
         if cur.__cause__ is not None:
             stack.append(cur.__cause__)
         if cur.__context__ is not None:

@@ -114,3 +114,8 @@ scope:
     assert err is None and lookup is None and parsed is not None
     assert parsed["objective"]["summary"] == "Optimize model: keep exact greedy parity"
     assert "profiler.cuda_op_timer" in yaml_text
+
+    # Must NOT silently mutate lines containing inline YAML comments (` #`)
+    ambiguous = "schema: intent.decision/1\nobjective:\n  summary: foo: bar # comment\n"
+    _, parsed_bad, _, err_bad = intent_compiler.parse_decision_reply(ambiguous)
+    assert parsed_bad is None and err_bad is not None and "invalid YAML syntax" in err_bad
