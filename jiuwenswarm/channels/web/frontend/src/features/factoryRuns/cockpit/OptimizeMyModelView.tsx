@@ -15,6 +15,7 @@ import {
 import {
   cockpitApi,
   type CockpitModelCatalogPayload,
+  type CockpitModelEntry,
   type ContinuousRunCampaign,
   type ModelProvidersSnapshot,
 } from './cockpitApi';
@@ -28,6 +29,7 @@ import {
   deriveSimpleProgressState,
   extractBestSimpleResult,
   extractRecentSimpleImprovements,
+  matchesSelectedModel,
   type SimpleBudgetPresetId,
   type SimpleOptimizationPlan,
 } from './optimizeModel';
@@ -53,6 +55,36 @@ const QUICK_PROMPTS = [
   'Run a deep optimization on Granite for maximum throughput',
 ];
 
+export function resolvePlanForTargetSwitch(
+  prev: SimpleOptimizationPlan,
+  models: CockpitModelEntry[],
+  nextTarget: HardwareProfileId,
+  goalManuallyEdited = false,
+  targetLabel?: string,
+): SimpleOptimizationPlan {
+  const nextDefault = defaultSimplePlan(models, nextTarget);
+  const currentEntry = models.find((m) => m.model_id === prev.modelId);
+  const isCurrentCompatible = Boolean(
+    currentEntry &&
+      (currentEntry.compatible_targets.length === 0 || currentEntry.compatible_targets.includes(nextTarget)),
+  );
+  const modelId = isCurrentCompatible ? prev.modelId : nextDefault.modelId;
+  const modelLabel = isCurrentCompatible ? (currentEntry?.label ?? prev.modelLabel) : nextDefault.modelLabel;
+  const hwLabel = targetLabel || SIMPLE_HARDWARE_OPTIONS.find((h) => h.id === nextTarget)?.shortLabel || nextTarget;
+  const goal = goalManuallyEdited
+    ? prev.goal
+    : isCurrentCompatible
+      ? `Speed up ${modelLabel} on ${hwLabel} while keeping exact output accuracy.`
+      : nextDefault.goal;
+  return {
+    ...prev,
+    targetProfile: nextTarget,
+    modelId,
+    modelLabel,
+    goal,
+  };
+}
+
 export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: OptimizeMyModelViewProps) {
   const { snapshot, loading, error: snapshotError, refresh } = useCockpitSnapshot();
   const [catalog, setCatalog] = useState<CockpitModelCatalogPayload | null>(null);
@@ -75,10 +107,19 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
 
   const poolSummary = useMemo(() => activePoolSummary(modelPool), [modelPool]);
   const [modelInitialized, setModelInitialized] = useState(false);
+  const [goalManuallyEdited, setGoalManuallyEdited] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [startFromBest, setStartFromBest] = useState(true);
-  const [stopping, setStopping] = useState(false);
+  const [operatorLabel, setOperatorLabel] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('sf_operator_label') ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
+  const [stoppingCampaignIds, setStoppingCampaignIds] = useState<Record<string, boolean>>({});
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [launchNotice, setLaunchNotice] = useState<string | null>(null);
   const [localCampaign, setLocalCampaign] = useState<ContinuousRunCampaign | null>(null);
@@ -129,17 +170,77 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
     return sortModelsForTargetProfile(matching.length > 0 ? matching : all, plan.targetProfile);
   }, [catalog, plan.targetProfile]);
 
+  const allCampaigns = useMemo(() => {
+    const serverCampaigns = snapshot?.continuous_runs?.campaigns ?? [];
+    if (!localCampaign) return serverCampaigns;
+    const exists = serverCampaigns.some((c) => c.campaign_id === localCampaign.campaign_id);
+    return exists ? serverCampaigns : [localCampaign, ...serverCampaigns];
+  }, [localCampaign, snapshot?.continuous_runs?.campaigns]);
+
+  const runningCampaigns = useMemo(
+    () => allCampaigns.filter((c) => c.status === 'running' || c.status === 'stopping_after_current'),
+    [allCampaigns],
+  );
+
+  const queuedOrderIds = useMemo(
+    () => snapshot?.continuous_runs?.queued_campaign_ids ?? [],
+    [snapshot?.continuous_runs?.queued_campaign_ids],
+  );
+
+  const queuedCampaigns = useMemo(() => {
+    const queued = allCampaigns.filter((c) => c.status === 'queued');
+    if (queuedOrderIds.length === 0) return queued;
+    return [...queued].sort((a, b) => {
+      const ia = queuedOrderIds.indexOf(a.campaign_id);
+      const ib = queuedOrderIds.indexOf(b.campaign_id);
+      if (ia >= 0 && ib >= 0) return ia - ib;
+      if (ia >= 0) return -1;
+      if (ib >= 0) return 1;
+      return 0;
+    });
+  }, [allCampaigns, queuedOrderIds]);
+
+  const stripCampaigns = useMemo(() => {
+    if (runningCampaigns.length > 0 || queuedCampaigns.length > 0) {
+      return [...runningCampaigns, ...queuedCampaigns];
+    }
+    return allCampaigns.length > 1 ? allCampaigns.slice(0, 4) : [];
+  }, [allCampaigns, queuedCampaigns, runningCampaigns]);
+
+  const activeRunCount = runningCampaigns.length;
+  const queuedRunCount = queuedCampaigns.length;
+  const maxConcurrentRuns = snapshot?.continuous_runs?.max_concurrent_runs ?? Math.max(1, activeRunCount);
+
   const activeCampaign = useMemo(() => {
-    const campaigns = snapshot?.continuous_runs?.campaigns ?? [];
-    const activeId = snapshot?.continuous_runs?.active_campaign_id;
-    const serverActive = activeId ? campaigns.find((c) => c.campaign_id === activeId) : null;
+    if (selectedCampaignId) {
+      const selected = allCampaigns.find((c) => c.campaign_id === selectedCampaignId);
+      if (selected) return selected;
+    }
+    const activeId =
+      snapshot?.continuous_runs?.active_campaign_id ??
+      snapshot?.continuous_runs?.active_campaign_ids?.[0] ??
+      null;
+    const serverActive = activeId ? allCampaigns.find((c) => c.campaign_id === activeId) : null;
     if (serverActive) return serverActive;
     if (localCampaign) {
-      const updated = campaigns.find((c) => c.campaign_id === localCampaign.campaign_id);
+      const updated = allCampaigns.find((c) => c.campaign_id === localCampaign.campaign_id);
       return updated ?? localCampaign;
     }
-    return campaigns[0] ?? null;
-  }, [localCampaign, snapshot?.continuous_runs]);
+    return allCampaigns[0] ?? null;
+  }, [allCampaigns, localCampaign, selectedCampaignId, snapshot?.continuous_runs]);
+
+  const handleOperatorLabelChange = (value: string) => {
+    setOperatorLabel(value);
+    try {
+      if (value.trim()) {
+        window.localStorage.setItem('sf_operator_label', value);
+      } else {
+        window.localStorage.removeItem('sf_operator_label');
+      }
+    } catch {
+      // Ignore storage errors (private browsing / restricted storage)
+    }
+  };
 
   const blockerMessage = snapshot?.continuous_runs?.blocker?.message ?? null;
   const progress = useMemo(
@@ -147,8 +248,8 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
     [activeCampaign, blockerMessage],
   );
   const bestResult = useMemo(
-    () => extractBestSimpleResult(snapshot, plan.targetProfile),
-    [snapshot, plan.targetProfile],
+    () => extractBestSimpleResult(snapshot, plan.targetProfile, [plan.modelId, plan.modelLabel]),
+    [snapshot, plan.targetProfile, plan.modelId, plan.modelLabel],
   );
   const recentImprovements = useMemo(
     () => extractRecentSimpleImprovements(snapshot, plan.targetProfile, 4),
@@ -156,14 +257,13 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
   );
 
   const handleChangeTarget = (nextTarget: HardwareProfileId) => {
-    const nextDefault = defaultSimplePlan(catalog?.models ?? [], nextTarget);
-    setPlan((prev) => ({
-      ...prev,
-      targetProfile: nextTarget,
-      modelId: nextDefault.modelId,
-      modelLabel: nextDefault.modelLabel,
-      goal: nextDefault.goal,
-    }));
+    const nextHwLabel =
+      (catalog?.targets ?? []).find((t) => t.target_profile === nextTarget)?.short_name ||
+      (catalog?.targets ?? []).find((t) => t.target_profile === nextTarget)?.label ||
+      undefined;
+    setPlan((prev) =>
+      resolvePlanForTargetSwitch(prev, catalog?.models ?? [], nextTarget, goalManuallyEdited, nextHwLabel),
+    );
     setLaunchError(null);
   };
 
@@ -179,6 +279,26 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
     }));
     setLaunchError(null);
   };
+
+  const bestCertifiedParentWinner = useMemo(() => {
+    const progression = snapshot?.cdr_waves?.carryover_progression ?? [];
+    const MANAGED_WINNER_RE = /^gui-wave-crun-[0-9a-f]{12}-iter[1-9]\d*-[1-9]\d*$/;
+    const selectedRefs = [plan.modelId, plan.modelLabel];
+
+    let bestScore = -1;
+    let bestCandidateId: string | null = null;
+    for (const step of progression) {
+      if (!step.best_candidate_id || !MANAGED_WINNER_RE.test(step.best_candidate_id)) continue;
+      if (step.target_profile !== plan.targetProfile) continue;
+      if (typeof step.best_decode_tok_s !== 'number' || step.best_decode_tok_s <= 0) continue;
+      if (!matchesSelectedModel(step.model, selectedRefs)) continue;
+      if (step.best_decode_tok_s > bestScore) {
+        bestScore = step.best_decode_tok_s;
+        bestCandidateId = step.best_candidate_id;
+      }
+    }
+    return bestCandidateId;
+  }, [plan.modelId, plan.modelLabel, plan.targetProfile, snapshot?.cdr_waves?.carryover_progression]);
 
   const handleStartOptimization = async () => {
     if (!plan.goal.trim()) {
@@ -197,12 +317,18 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
         deliveries_per_run: budget.deliveriesPerRun,
         dimension_shape: budget.dimensionShape,
         carry_over_best: true,
-        initial_parent_winner: startFromBest ? 'latest' : null,
+        initial_parent_winner: startFromBest ? bestCertifiedParentWinner : null,
         model_id: plan.modelId,
+        ...(operatorLabel.trim() ? { submitted_by: operatorLabel.trim() } : {}),
       });
       if (res.ok && res.campaign) {
         setLocalCampaign(res.campaign);
-        setLaunchNotice('Optimization started — tracking live progress below.');
+        setSelectedCampaignId(res.campaign.campaign_id);
+        setLaunchNotice(
+          res.campaign.status === 'queued'
+            ? 'Optimization queued — will start automatically when a slot opens.'
+            : 'Optimization started — tracking live progress below.',
+        );
         void refresh();
         return;
       }
@@ -227,19 +353,39 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
     }
   };
 
-  const handleStopOptimization = async () => {
-    if (!activeCampaign) return;
-    setStopping(true);
+  const handleStopCampaign = async (campaignId: string) => {
+    setStoppingCampaignIds((prev) => ({ ...prev, [campaignId]: true }));
     try {
-      const res = await cockpitApi.stopContinuousRunAfterCurrent(activeCampaign.campaign_id);
+      const res = await cockpitApi.stopContinuousRunAfterCurrent(campaignId);
       if (res.ok && res.campaign) {
-        setLocalCampaign(res.campaign);
+        if (activeCampaign?.campaign_id === campaignId || localCampaign?.campaign_id === campaignId) {
+          setLocalCampaign(res.campaign);
+        }
         showToast('Will stop after the current round finishes.');
         void refresh();
+        return;
       }
+      const errMsg = res.detail || `Could not stop run (HTTP ${res.status}).`;
+      setLaunchError(errMsg);
+      showToast(errMsg);
+    } catch {
+      const errMsg = 'Could not reach the Cockpit server to stop the optimization run.';
+      setLaunchError(errMsg);
+      showToast(errMsg);
     } finally {
-      setStopping(false);
+      setStoppingCampaignIds((prev) => {
+        const next = { ...prev };
+        delete next[campaignId];
+        return next;
+      });
     }
+  };
+
+  const activeStopping = Boolean(activeCampaign && stoppingCampaignIds[activeCampaign.campaign_id]);
+
+  const handleStopOptimization = async () => {
+    if (!activeCampaign) return;
+    await handleStopCampaign(activeCampaign.campaign_id);
   };
 
   const labOnline = snapshot?.loops.lab.status === 'live';
@@ -783,7 +929,10 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
               <textarea
                 rows={2}
                 value={plan.goal}
-                onChange={(e) => setPlan((prev) => ({ ...prev, goal: e.target.value }))}
+                onChange={(e) => {
+                  setGoalManuallyEdited(true);
+                  setPlan((prev) => ({ ...prev, goal: e.target.value }));
+                }}
                 data-testid="optimize-goal-input"
                 style={{
                   padding: '9px 11px',
@@ -802,7 +951,10 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                 <button
                   key={q}
                   type="button"
-                  onClick={() => setPlan((prev) => ({ ...prev, goal: q }))}
+                  onClick={() => {
+                    setGoalManuallyEdited(true);
+                    setPlan((prev) => ({ ...prev, goal: q }));
+                  }}
                   style={{
                     border: '1px solid #e2e8f0',
                     background: '#f8fafc',
@@ -857,7 +1009,11 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                   type="button"
                   onClick={() => setStartFromBest(true)}
                   data-testid="optimize-start-best"
-                  title="Build on top of the best previously certified winner for this hardware/model (falls back to stock llama.cpp if none exists)"
+                  title={
+                    bestCertifiedParentWinner
+                      ? `Build on top of the best previously certified winner (${bestCertifiedParentWinner})`
+                      : 'Starts from stock baseline until a certified winner exists'
+                  }
                   style={{
                     padding: '5px 11px',
                     borderRadius: 999,
@@ -887,34 +1043,77 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                     cursor: 'pointer',
                   }}
                 >
-                  Fresh Stock llama.cpp
+                  Fresh Stock Engine
                 </button>
               </div>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  color: '#475569',
+                  flex: '1 1 260px',
+                  maxWidth: 420,
+                }}
+              >
+                <span style={{ whiteSpace: 'nowrap' }}>Your Name:</span>
+                <input
+                  type="text"
+                  value={operatorLabel}
+                  onChange={(e) => handleOperatorLabelChange(e.target.value)}
+                  placeholder="Your name (optional, for multi-user runs)"
+                  data-testid="optimize-operator-label-input"
+                  style={{
+                    flex: '1 1 auto',
+                    minWidth: 180,
+                    padding: '6px 10px',
+                    borderRadius: 7,
+                    border: '1px solid #cbd5e1',
+                    fontSize: 12,
+                    color: '#0f172a',
+                    background: '#fff',
+                    fontWeight: 500,
+                  }}
+                />
+              </label>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 {progress.isRunning && (
                   <button
                     type="button"
                     className="ck-btn ck-btn-ghost"
-                    disabled={stopping}
+                    disabled={activeStopping}
                     onClick={() => void handleStopOptimization()}
                     data-testid="optimize-stop-btn"
                   >
                     <Square size={12} aria-hidden />
-                    <span>{stopping ? 'Stopping…' : 'Stop After Round'}</span>
+                    <span>{activeStopping ? 'Stopping…' : 'Stop After Round'}</span>
                   </button>
                 )}
                 <button
                   type="button"
                   className="ck-btn ck-btn-l2"
-                  disabled={submitting || progress.isRunning || Boolean(blockerMessage)}
+                  disabled={submitting || Boolean(blockerMessage)}
                   title={blockerMessage ?? undefined}
                   onClick={() => void handleStartOptimization()}
                   data-testid="optimize-start-btn"
                   style={{ padding: '9px 18px', fontSize: 13, fontWeight: 800 }}
                 >
                   <Play size={13} aria-hidden />
-                  <span>{submitting ? 'Starting…' : progress.isRunning ? 'Optimization Running…' : 'Start Optimization'}</span>
+                  <span>
+                    {submitting
+                      ? 'Starting…'
+                      : activeRunCount >= maxConcurrentRuns && activeRunCount > 0
+                        ? 'Queue Optimization'
+                        : activeRunCount > 0
+                          ? 'Start Another Run'
+                          : 'Start Optimization'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -979,21 +1178,187 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                 Live Optimization Progress
               </h2>
             </div>
-            <span
-              className={`ck-pill ${
-                progress.stage === 'ready'
-                  ? 'ck-pill-l2'
-                  : progress.stage === 'failed'
-                    ? 'ck-pill-danger'
-                    : progress.isRunning
-                      ? 'ck-pill-l1'
-                      : 'ck-pill-muted'
-              }`}
-              data-testid="optimize-progress-badge"
-            >
-              {progress.headline}
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span
+                className={`ck-pill ${
+                  progress.stage === 'ready'
+                    ? 'ck-pill-l2'
+                    : progress.stage === 'failed'
+                      ? 'ck-pill-danger'
+                      : progress.isRunning
+                        ? 'ck-pill-l1'
+                        : 'ck-pill-muted'
+                }`}
+                data-testid="optimize-progress-badge"
+              >
+                {progress.headline}
+              </span>
+              <button
+                type="button"
+                className="ck-btn ck-btn-ghost"
+                onClick={onOpenDevCockpit}
+                data-testid="optimize-step2-inspect-cockpit-btn"
+                style={{ padding: '5px 10px', fontSize: 11.5, fontWeight: 700, color: '#2563eb' }}
+              >
+                <span>Inspect Live Progress in Cockpit →</span>
+              </button>
+            </div>
           </div>
+
+          {stripCampaigns.length > 0 && (
+            <div
+              data-testid="optimize-multi-run-strip"
+              style={{
+                marginBottom: 14,
+                border: '1px solid #e2e8f0',
+                borderRadius: 10,
+                background: '#f8fafc',
+                padding: '10px 12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 6,
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  color: '#334155',
+                }}
+              >
+                <span>
+                  Active &amp; Queued Runs · {activeRunCount} running · {queuedRunCount} queued · max {maxConcurrentRuns} concurrent
+                </span>
+                {activeCampaign && (
+                  <span style={{ fontSize: 11, fontWeight: 500, color: '#64748b' }}>
+                    Viewing:{' '}
+                    <code className="ck-mono" style={{ color: '#0f172a', fontWeight: 700 }}>
+                      {activeCampaign.campaign_id.length > 18
+                        ? `${activeCampaign.campaign_id.slice(0, 18)}…`
+                        : activeCampaign.campaign_id}
+                    </code>
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {stripCampaigns.map((c) => {
+                  const isFocused = activeCampaign?.campaign_id === c.campaign_id;
+                  const shortId = c.campaign_id.length > 18 ? `${c.campaign_id.slice(0, 18)}…` : c.campaign_id;
+                  const fifoIdx = queuedOrderIds.indexOf(c.campaign_id);
+                  const queueIdx = c.status === 'queued'
+                    ? (fifoIdx >= 0 ? fifoIdx : queuedCampaigns.findIndex((q) => q.campaign_id === c.campaign_id))
+                    : -1;
+                  const statusLabel =
+                    c.status === 'running'
+                      ? 'Running'
+                      : c.status === 'queued'
+                        ? `Queued #${queueIdx >= 0 ? queueIdx + 1 : 1}`
+                        : c.status === 'stopping_after_current'
+                          ? 'Stopping'
+                          : c.status === 'completed'
+                            ? 'Completed'
+                            : c.status === 'failed'
+                              ? 'Failed'
+                              : c.status === 'stopped_gracefully'
+                                ? 'Stopped'
+                                : c.status;
+                  const statusPillClass =
+                    c.status === 'running'
+                      ? 'ck-pill-l1'
+                      : c.status === 'queued' || c.status === 'stopping_after_current'
+                        ? 'ck-pill-amber'
+                        : c.status === 'completed'
+                          ? 'ck-pill-l2'
+                          : c.status === 'failed'
+                            ? 'ck-pill-danger'
+                            : 'ck-pill-muted';
+                  const canStop = c.status === 'running' || c.status === 'queued';
+                  const isStoppingThis = Boolean(stoppingCampaignIds[c.campaign_id]);
+                  return (
+                    <div
+                      key={c.campaign_id}
+                      data-testid={`optimize-run-row-${c.campaign_id}`}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                        padding: '5px 8px',
+                        borderRadius: 8,
+                        border: `1px solid ${isFocused ? '#2563eb' : '#e2e8f0'}`,
+                        background: isFocused ? '#eff6ff' : '#ffffff',
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCampaignId(c.campaign_id)}
+                        aria-pressed={isFocused}
+                        title={`Focus progress tracker on ${c.campaign_id}`}
+                        style={{
+                          flex: '1 1 auto',
+                          minWidth: 0,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                          padding: '2px 2px',
+                          border: 'none',
+                          background: 'transparent',
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                          color: 'inherit',
+                          font: 'inherit',
+                        }}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                          <code className="ck-mono" style={{ fontWeight: 700, color: '#0f172a', fontSize: 11.5 }} title={c.campaign_id}>
+                            {shortId}
+                          </code>
+                          {c.submitted_by && c.submitted_by.trim() && (
+                            <span
+                              className="ck-pill ck-pill-muted"
+                              style={{ fontSize: 10.5, fontWeight: 700, color: '#334155' }}
+                            >
+                              {c.submitted_by.trim()}
+                            </span>
+                          )}
+                          {c.target_profile && (
+                            <span style={{ fontSize: 11, color: '#64748b' }}>
+                              {c.target_profile}
+                            </span>
+                          )}
+                        </span>
+                        <span className={`ck-pill ${statusPillClass}`} style={{ fontSize: 10.5 }}>
+                          {statusLabel}
+                        </span>
+                      </button>
+                      {canStop && (
+                        <button
+                          type="button"
+                          className="ck-btn ck-btn-ghost"
+                          disabled={isStoppingThis}
+                          data-testid={`optimize-run-stop-${c.campaign_id}`}
+                          onClick={() => void handleStopCampaign(c.campaign_id)}
+                          style={{ padding: '3px 8px', fontSize: 11, flexShrink: 0 }}
+                        >
+                          <Square size={10} aria-hidden />
+                          <span>{isStoppingThis ? 'Stopping…' : 'Stop'}</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div
             data-testid="optimize-progress-stepper"

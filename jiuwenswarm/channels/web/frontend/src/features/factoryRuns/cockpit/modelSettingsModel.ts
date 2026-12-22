@@ -17,6 +17,10 @@ export function providerDisplayTitle(provider: ModelProviderId): string {
   return provider === 'gemini' ? 'Google / Gemini' : 'OpenAI / Codex';
 }
 
+export function isProviderOAuthEnabled(status: ModelProviderStatus | null | undefined): boolean {
+  return status?.oauth_enabled !== false;
+}
+
 export function providerBadgeSpec(status: ModelProviderStatus | null | undefined): ProviderBadgeSpec {
   if (!status) {
     return { label: 'Checking…', tone: 'muted' };
@@ -111,6 +115,18 @@ export function providerErrorHint(code: string | null | undefined, provider: Mod
   }
   if (clean === 'OAUTH_URL_NOT_AVAILABLE') {
     return 'Could not obtain a browser sign-in link from the CLI. Try again or use a Gemini API Key.';
+  }
+  if (clean === 'OAUTH_DISABLED') {
+    return 'Google OAuth sign-in is disabled by shared-host policy (set FACTORY_GEMINI_ALLOW_OAUTH=1 on the server to enable). Sign in with a Gemini API Key instead.';
+  }
+  if (clean === 'LOGIN_EXPIRED') {
+    return 'Sign-in session timed out after 5 minutes. Click Sign In again to get a fresh link.';
+  }
+  if (clean === 'OAUTH_LOGIN_FAILED') {
+    return 'Google sign-in did not complete. Check the authorization code and try again, or use a Gemini API Key.';
+  }
+  if (clean === 'INVALID_MODEL') {
+    return 'Selected model identifier is invalid. Choose a model from the dropdown.';
   }
   return clean;
 }

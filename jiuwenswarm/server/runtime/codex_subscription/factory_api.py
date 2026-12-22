@@ -70,6 +70,11 @@ def _validate_call(entry, schemas, selected):
     if not isinstance(entry, dict) or set(entry) != {'name', 'arguments'}:
         raise ValueError('Expected one function proposal')
     name, arguments = entry['name'], entry['arguments']
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError as exc:
+            raise ValueError('Function proposal arguments must be valid JSON object') from exc
     if not isinstance(name, str) or name not in schemas or (selected and name != selected) or not isinstance(arguments, dict):
         raise ValueError('Function proposal is outside the request')
     Draft202012Validator(schemas[name], registry=LOCAL_SCHEMAS).validate(arguments)
@@ -80,15 +85,42 @@ def _validate_call(entry, schemas, selected):
     }
 
 
-def _message(text, schemas, selected, required, *, allow_parallel=True):
-    if not schemas:
-        return {'role': 'assistant', 'content': text}, 'stop'
+def _extract_reply_json_object(text: str) -> dict:
     stripped = text.strip()
     if stripped.startswith('```'):
         fence_match = re.fullmatch(r'```(?:json)?\s*\r?\n(.*?)\r?\n```', stripped, flags=re.DOTALL | re.IGNORECASE)
         if fence_match:
             stripped = fence_match.group(1).strip()
-    row = json.loads(stripped)
+    try:
+        row = json.loads(stripped)
+        if isinstance(row, dict):
+            return row
+    except ValueError:
+        pass
+    # Handle Gemini / non-Codex replies that include brief prose before a fenced JSON block.
+    for match in reversed(list(re.finditer(r'```(?:json)?\s*\r?\n(.*?)\r?\n```', stripped, flags=re.DOTALL | re.IGNORECASE))):
+        candidate = match.group(1).strip()
+        try:
+            row = json.loads(candidate)
+            if isinstance(row, dict):
+                return row
+        except ValueError:
+            continue
+    decoder = json.JSONDecoder()
+    for idx in (m.start() for m in re.finditer(r'\{', stripped)):
+        try:
+            row, end = decoder.raw_decode(stripped[idx:])
+        except ValueError:
+            continue
+        if isinstance(row, dict) and not stripped[idx + end:].strip():
+            return row
+    raise ValueError('Expected one reply object')
+
+
+def _message(text, schemas, selected, required, *, allow_parallel=True):
+    if not schemas:
+        return {'role': 'assistant', 'content': text}, 'stop'
+    row = _extract_reply_json_object(text)
     if not isinstance(row, dict):
         raise ValueError('Expected one reply object')
     if not required and set(row) == {'content'} and isinstance(row['content'], str) and row['content'].strip():
@@ -265,6 +297,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             invoke_kwargs['deny_native_tools'] = True
         provider_used = 'codex'
         effective_model = requested_model
+        failover_from: str | None = None
         try:
             max_attempts = 1 if metered_pc else max(1, int(os.environ.get('FACTORY_BRIDGE_RETRIES', '3')))
             for attempt in range(1, max_attempts + 1):
@@ -275,6 +308,9 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                             reply = await invoke(prompt, **invoke_kwargs)
                     break
                 except (CodexError, GeminiCliError) as exc:
+                    # Never sleep-retry on quota exhaustion or auth errors; fail fast so callers/pool switch cleanly.
+                    if str(exc) in {'QUOTA_DEPLETED', 'AUTH_REQUIRED', 'CLI_NOT_INSTALLED', 'INVALID_MODEL'}:
+                        raise
                     if str(exc) in {'TURN_FAILED', 'TRANSPORT_ERROR', 'RUNTIME_TIMEOUT'} and attempt < max_attempts:
                         await asyncio.sleep(2 * attempt)
                         continue
@@ -297,6 +333,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             identity = reply.get('identity') or {}
             effective_model = str(identity.get('effective') or requested_model)
             provider_used = str(identity.get('provider') or provider_used)
+            failover_from = str(identity.get('failover_from') or '') or None
             if pool is None and identity.get('effective') != requested_model:
                 raise ValueError('Model identity mismatch')
             text = reply.get('text')
@@ -340,12 +377,15 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             return error(502, 'invalid_model_reply', **receipt)
         finally:
             ended = time.monotonic()
-            observe({'request_id': request_id, 'model': effective_model, 'provider': provider_used,
-                     'outcome': outcome, 'tokens': tokens,
-                     'tool_call_count': tool_call_count,
-                     'queue_ms': round(((started if started is not None else ended) - queued) * 1000),
-                     'model_ms': round((ended - started) * 1000) if started is not None else None,
-                     'elapsed_ms': round((ended - queued) * 1000)})
+            obs = {'request_id': request_id, 'model': effective_model, 'provider': provider_used,
+                   'outcome': outcome, 'tokens': tokens,
+                   'tool_call_count': tool_call_count,
+                   'queue_ms': round(((started if started is not None else ended) - queued) * 1000),
+                   'model_ms': round((ended - started) * 1000) if started is not None else None,
+                   'elapsed_ms': round((ended - queued) * 1000)}
+            if failover_from:
+                obs['failover_from'] = failover_from
+            observe(obs)
 
     return app
 

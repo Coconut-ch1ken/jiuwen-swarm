@@ -15,48 +15,24 @@ class TransientTransportError(RuntimeError):
     """A model call exhausted its transport retry budget."""
 
 
-def _is_provider_wrapper_error(exc) -> bool:
-    """Return True only for OpenJiuwen / OpenAI / httpx provider-adapter exceptions (not arbitrary app errors)."""
-    mod = type(exc).__module__ or ''
-    return mod.startswith(('openjiuwen', 'openai', 'httpx'))
-
-
 def is_server_500_error(exc):
     """Return True when an exception chain carries an HTTP 500 server error (e.g. tool-call parse 500)."""
     seen = set()
-    stack = [exc]
-    while stack:
-        cur = stack.pop()
-        if cur is None or id(cur) in seen:
-            continue
+    cur = exc
+    while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
         if isinstance(cur, (openai.APIStatusError, httpx.HTTPStatusError)):
             response = getattr(cur, 'response', None)
-            status = getattr(response, 'status_code', None) if response is not None else None
-            if status is not None:
-                if status == 500:
-                    return True
-                continue
-        status_attr = getattr(cur, 'status_code', None)
-        if status_attr is not None:
-            if status_attr == 500:
+            if response is not None and getattr(response, 'status_code', None) == 500:
                 return True
-            continue
-        if _is_provider_wrapper_error(cur):
-            msg = str(cur)
-            if 'Error code: 500' in msg or 'Failed to parse tool call' in msg:
-                return True
-        if cur.__cause__ is not None:
-            stack.append(cur.__cause__)
-        if cur.__context__ is not None:
-            stack.append(cur.__context__)
+        if getattr(cur, 'status_code', None) == 500:
+            return True
+        cur = cur.__cause__
     return False
 
 
 def is_transient_transport(exc):
     """Classify structured provider errors, including causes wrapped by openJiuwen."""
-    if is_server_500_error(exc):
-        return True
     while exc is not None:
         if isinstance(exc, (TimeoutError, ConnectionResetError, httpx.TimeoutException,
                             httpx.RemoteProtocolError, openai.APIConnectionError)):

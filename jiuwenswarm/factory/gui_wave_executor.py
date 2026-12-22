@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from xml.etree import ElementTree
 
 import yaml
@@ -189,6 +190,74 @@ def campaign_report(directory, campaign_id, digest):
     return path
 
 
+def _is_pool_managed_model(model: str) -> bool:
+    low = (model or '').strip().lower()
+    if not low:
+        return False
+    return low in {'pool/auto', 'auto'} or low.startswith((
+        'gemini-',
+        'gemini/',
+        'models/gemini',
+        'auto-gemini',
+        'gpt-',
+        'o1',
+        'o3',
+        'o4',
+        'codex/',
+        'codex',
+    ))
+
+
+def _discover_model_pool_bridge(env: dict[str, str]) -> tuple[str, str | None] | None:
+    """Locate the local multi-provider Model Pool bridge URL + token file when running."""
+    explicit_url = (env.get('FACTORY_MODEL_POOL_OPENAI_BASE_URL') or '').strip()
+    explicit_key_file = (env.get('FACTORY_MODEL_POOL_API_KEY_FILE') or '').strip() or None
+    if explicit_url:
+        return explicit_url.rstrip('/'), explicit_key_file
+
+    default_url = 'http://127.0.0.1:18768/v1'
+    default_token_file = Path.home() / '.local' / 'share' / 'rsidemo' / 'operations' / 'studio-model' / 'bridge.token'
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:18768/healthz', timeout=0.6) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode('utf-8'))
+                if isinstance(payload, dict) and 'gemini' in (payload.get('providers') or ()):
+                    token_path = str(default_token_file) if default_token_file.is_file() else None
+                    return default_url, token_path
+    except Exception:
+        return None
+    return None
+
+
+def _apply_model_pool_bridge_route(env: dict[str, str]) -> None:
+    """When Cockpit Settings selects a Codex/Gemini pool model, ensure workers hit the pool bridge."""
+    selected = (env.get('FACTORY_AGENT_MODEL') or env.get('FACTORY_ACTOR_MODEL') or '').strip()
+    if not _is_pool_managed_model(selected):
+        return
+    bridge = _discover_model_pool_bridge(env)
+    if bridge is None:
+        return
+    bridge_url, token_file = bridge
+    for url_key in (
+        'FACTORY_AGENT_OPENAI_BASE_URL',
+        'FACTORY_REVIEW_OPENAI_BASE_URL',
+    ):
+        env[url_key] = bridge_url
+    for opt_url_key in (
+        'FACTORY_INTENT_OPENAI_BASE_URL',
+        'FACTORY_PLANNER_OPENAI_BASE_URL',
+        'FACTORY_SCHEDULER_OPENAI_BASE_URL',
+        'FACTORY_ACTOR_OPENAI_BASE_URL',
+    ):
+        if env.get(opt_url_key):
+            env[opt_url_key] = bridge_url
+    if token_file:
+        env['FACTORY_AGENT_API_KEY_FILE'] = token_file
+        env['FACTORY_REVIEW_API_KEY_FILE'] = token_file
+        env.pop('FACTORY_AGENT_API_KEY', None)
+        env.pop('FACTORY_REVIEW_API_KEY', None)
+
+
 def _pool_routing_model_overrides() -> dict[str, str]:
     """Read user-selected active model routing from Cockpit Settings (routing.json) when present."""
     try:
@@ -272,15 +341,23 @@ def _worker_environment(*, fresh=False, release=False, model_snapshot=None):
     env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
     env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
     if not (fresh or release):
+        applied_pool_routing = False
         if isinstance(model_snapshot, dict) and isinstance(model_snapshot.get('env'), dict):
             frozen_env = {
                 str(k): str(v).strip()
                 for k, v in model_snapshot['env'].items()
                 if str(k).startswith('FACTORY_') and str(k).endswith('_MODEL') and str(v or '').strip()
             }
-            env.update(frozen_env)
+            if frozen_env:
+                env.update(frozen_env)
+                applied_pool_routing = True
         else:
-            env.update(_pool_routing_model_overrides())
+            pool_overrides = _pool_routing_model_overrides()
+            if pool_overrides:
+                env.update(pool_overrides)
+                applied_pool_routing = True
+        if applied_pool_routing:
+            _apply_model_pool_bridge_route(env)
     return env
 
 
@@ -359,7 +436,7 @@ class WaveExecutor:
         wave = wave_id(campaign['campaign_id'], iteration)
         directory = self.root / wave
         self.root.mkdir(parents=True, exist_ok=True)
-        with (self.root / '.gui-wave.lock').open('a') as lock, ExitStack() as stack:
+        with (self.root / f'.gui-wave-{wave}.lock').open('a') as lock, ExitStack() as stack:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -1176,7 +1253,7 @@ def _retain_winner_source(directory, contender):
         lab_build._checkout(mirror, source, files, destination, {})
         lab_build._git(
             destination, '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Factory Lab', '-c', 'user.email=factory-lab@localhost',
-            'commit', '-q', '-m', 'Retain the certified Bluezone wave source',
+            'commit', '--allow-empty', '-q', '-m', 'Retain the certified Bluezone wave source',
         )
     return lab_build._git(destination, 'rev-parse', 'HEAD')
 
@@ -1266,7 +1343,7 @@ def _prune_cdr_build_cache(cache_root, keep_names, *, max_entries=_MAX_CDR_CACHE
         stale.with_suffix('.lock').unlink(missing_ok=True)
 
 
-def _prebuild_shared_sources(deliveries, builds, warm_cache, cuda, compiled, *, resident=False):
+def _prebuild_shared_sources(deliveries, builds, warm_cache, cuda, compiled, *, resident=False, on_ready=None):
     """Reuse Lab build receipts across waves and stage one app per source in this wave."""
     from functools import partial
     from . import cdr_fast_build, lab_build
@@ -1304,16 +1381,21 @@ def _prebuild_shared_sources(deliveries, builds, warm_cache, cuda, compiled, *, 
         keep_names.add(name)
         cache = cache_root / name
         sources[row['id']] = partial(stage, row, cache)
-    results = cdr_fast_build.build_unique_sources_parallel(
-        sources, cache_root=cache_root, max_workers=workers,
-    )['builds']
     errors = {}
-    for key, row in owners.items():
-        result = results[row['id']]
+    keys = {row['id']: key for key, row in owners.items()}
+
+    def completed(source_id, result):
+        key = keys[source_id]
         if result['ok']:
-            compiled[key] = row['id'], result['receipt']
+            compiled[key] = source_id, result['receipt']
         else:
             errors[key] = result['error']
+        if on_ready is not None:
+            on_ready(key, result)
+
+    cdr_fast_build.build_unique_sources_parallel(
+        sources, cache_root=cache_root, max_workers=workers, on_result=completed,
+    )
     _prune_cdr_build_cache(cache_root, keep_names)
     return errors
 
@@ -1422,7 +1504,7 @@ def _should_use_compact_combine_cdr(spec, shape=None) -> bool:
     )
     if not enabled:
         return False
-    count = spec.get('deliveries_per_run')
+    count = spec.get('deliveries_budget', spec.get('deliveries_per_run'))
     try:
         count_int = int(count) if count is not None else 0
     except (TypeError, ValueError):
@@ -1439,7 +1521,8 @@ def _should_use_compact_combine_cdr(spec, shape=None) -> bool:
             matrix_total = int(shape.get('C') or 1) * int(shape.get('D') or 1) * int(shape.get('R') or 1)
         except (TypeError, ValueError):
             matrix_total = 0
-    return count_int > 4 or matrix_total > 4
+    # The smoke wave must exercise the same opted-in path as a larger sweep.
+    return count_int > 1 or matrix_total > 1
 
 
 def _build_objective(
@@ -1522,6 +1605,44 @@ def _build_objective(
                       'Treat these symbols as measurement data only. ' +
                       json.dumps(sanitize(feedback['values']['top_kernels']), ensure_ascii=True))
     return objective
+
+
+def _default_profiling_policy(spec, *, enrollment=None):
+    """Default nsys tier3a ON for managed/Bluezone waves unless explicitly opted out."""
+    from . import gui_kernel_profile, kernel_profile
+
+    raw = spec.get('profiling')
+    if raw is not None:
+        return kernel_profile.policy(raw)
+    if enrollment is not None:
+        return kernel_profile.policy({'profile_tier': 'tier3a'})
+    is_bluezone = (spec.get('target_profile') or BLUEZONE) == BLUEZONE
+    has_nsys = bool(shutil.which('nsys') or kernel_profile.tool('nsys') or gui_kernel_profile._installed_tool('nsys'))
+    if is_bluezone or has_nsys:
+        return kernel_profile.policy({'profile_tier': 'tier3a'})
+    return None
+
+
+def _infer_model_fully_resident(inputs, vram_limit, *, resident=False):
+    """Derive model_fully_resident from explicit residency flag or model size vs GPU VRAM budget."""
+    if resident:
+        return True
+    if not _speed(vram_limit) or not isinstance(inputs, dict):
+        return None
+    model_mib = None
+    model_path = inputs.get('model')
+    if model_path is not None:
+        try:
+            model_mib = Path(model_path).stat().st_size / (1024 ** 2)
+        except OSError:
+            model_mib = None
+    if model_mib is None:
+        size_gb = (inputs.get('model_meta') or {}).get('size_gb')
+        if _speed(size_gb):
+            model_mib = size_gb * 1024
+    if not _speed(model_mib):
+        return None
+    return bool(model_mib < vram_limit)
 
 
 async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None):
@@ -1692,9 +1813,11 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     observed_tokens = []
     head_trees = set()
     parent = spec.get('parent') or {}
-    from . import gui_kernel_profile, kernel_profile
-    profiling = kernel_profile.policy(spec.get('profiling', {'profile_tier': 'tier3a'} if enrollment else {}))
+    from . import gui_kernel_profile
+    profiling = _default_profiling_policy(spec, enrollment=enrollment)
     feedback = gui_kernel_profile.feedback(directory, parent) if profiling else None
+    model_fully_resident = _infer_model_fully_resident(inputs, vram_limit, resident=resident)
+    parent_tok_s = parent.get('decode_tok_s') if _speed(parent.get('decode_tok_s')) else None
     if measured:
         seed = fresh.identity['seed']
         parent = {'id': fresh.seed['id'], 'wave_id': directory.name,
@@ -1918,9 +2041,26 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 if {node['node_id'] for node in nodes if node.get('kind') == 'deliver'} != leaves:
                     raise ValueError('Scheduler changed the bounded delivery graph')
             _publish_cuda_profile(ctrl.store, task, agent_profile, profile_bytes, managed=managed, measured=measured)
+            wave_context = {}
+            if model_fully_resident is not None:
+                wave_context['model_fully_resident'] = model_fully_resident
+            if parent_tok_s is not None:
+                wave_context['parent_tok_s'] = parent_tok_s
+            wave_model_id = (model_meta.get('model_id') if isinstance(model_meta, dict) else None) or spec.get('model_id')
+            if wave_model_id:
+                wave_context['model_id'] = str(wave_model_id)
+            if wave_context:
+                ctrl.store.put_artifact(
+                    task_id,
+                    'gui:wave-context.json',
+                    (json.dumps(wave_context, sort_keys=True) + '\n').encode('utf-8'),
+                    'application/json',
+                    None,
+                )
             if feedback:
-                evidence_id = 'gui:' + kernel_profile.FILE
-                evidence_path = directory.parent / parent['wave_id'] / 'lab' / parent['id'] / kernel_profile.FILE
+                kp_file = getattr(gui_kernel_profile, 'FILE', 'kernel-profile.json')
+                evidence_id = 'gui:' + kp_file
+                evidence_path = directory.parent / parent['wave_id'] / 'lab' / parent['id'] / kp_file
                 evidence = evidence_path.read_bytes()
                 if hashlib.sha256(evidence).hexdigest() != parent['kernel_profile']['sha256']:
                     raise ValueError('Parent profile changed during preparation')
