@@ -31,6 +31,7 @@ jobs:
             tests/factory/test_cdr_traits_and_scheduler_ccs.py \
             tests/factory/test_granite_production_matrix.py \
             tests/factory/test_lab_stats.py \
+            tests/factory/test_direct_source_deliver_multicandidate.py \
             tests/factory/test_lab_quality.py \
             tests/factory/test_lab_quality_report.py \
             tests/factory/test_lab_quality_run.py \

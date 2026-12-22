@@ -86,7 +86,12 @@ def test_direct_source_deliver_handles_multicandidate_shared_stock(tmp_path: Pat
         assert res is not None and res['mode'] == 'direct_source_deliver'
         pkg = json.loads(store.artifact_bytes('t-multi', f"lab-package:{res['package_id']}"))
         assert list(pkg['lab_task']['arms'].keys()) == ['candidate-2']
-        measure = next(test for test in pkg['lab_task']['tests'] if test['id'] == 'measure')
+        tests = pkg['lab_task']['tests']
+        assert sorted(test['id'] for test in tests) == ['measure', 'parity']
+        parity = next(test for test in tests if test['id'] == 'parity')
+        assert parity['check'] == 'parity'
+        assert parity['arms'] == ['candidate-2']
+        measure = next(test for test in tests if test['id'] == 'measure')
         assert measure['arms'] == ['candidate-2']
         assert measure['measure'] == ['decode']
         assert measure['requests'] == ['prompt']
