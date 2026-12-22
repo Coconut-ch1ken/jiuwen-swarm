@@ -22,6 +22,7 @@
 | [UX-329](UX-329/TASK.md) | Retain preadmission wave attempts and expose their outcomes in Cockpit | Codex | Yes, [#329](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/329) | Continuous runs, wave executor and retained archives | `UX-329/` | [tasks.md](UX-329/tasks.md) |
 | [UX-333](UX-333/TASK.md) | Fresh Bluezone browser launch and deterministic replay | Codex | Yes, consolidated M2 request | UX-328, native Factory, Bluezone Lab | `UX-333/` | [tasks.md](UX-333/tasks.md) |
 | [UX-476](UX-476/TASK.md) | Read RSI findings from a laptop and identify connectivity failures | Saurav | Yes, [#476](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/476) | Bluezone RSI, Windows launcher from #465 | UX-476/ | [tasks.md](UX-476/tasks.md) |
+| [UX-524](UX-524/TASK.md) | Keep generated wave objectives and Intent decisions valid through verification | Codex | Yes, PR #524 follow-up | Wave executor, Intent Compiler, Planner | UX-524/ | [tasks.md](UX-524/tasks.md) |
 
 ## Source coverage allocation
 

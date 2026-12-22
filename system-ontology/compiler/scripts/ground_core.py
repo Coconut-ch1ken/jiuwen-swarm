@@ -1502,7 +1502,7 @@ def build_packet(onto_dir, target_id, request_file, out_file=None, *, ws=None, u
             + '; '.join(f"{f['path']}: {f['says']}" for f in schema_findings)
         )
 
-    engine_name = req['source']['repository'].rstrip('/').split('/')[-1]
+    engine_name = _strip_git_suffix(req['source']['repository'].rstrip('/').split('/')[-1])
     revision = req['source']['revision']
     inv, mapping = load_engine_inventory(onto, engine_name, revision)
     inv_rev = str(inv['revision']).split()[0] if inv and inv.get('revision') else None

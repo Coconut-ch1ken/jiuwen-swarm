@@ -10,7 +10,9 @@
 3. The host deterministically compiles those steps into ``factory.node-contracts/1``
    and ``factory.plan/1`` (``plan_compile``), binding ``obligations``, ``measurement``,
    typed ports, verifiers, authority ceilings and limits.
-4. Two internal verification layers prove the result, with up to 3 feedback rounds:
+4. Two internal verification layers check each proposal. The planner allows five rounds by
+   default per synthesis or resume. Set ``FACTORY_PLANNER_MAX_ROUNDS`` to choose 1–15 rounds.
+   Explicit ``rounds`` arguments take precedence.
    * static checks: ``node_contract.problems``, ``planner.check_plan``, bridged M1 + M2 ``plan_checks``;
    * formal model checking: TLC explores every interleaving under ``tla/TaskGraphExec.tla``.
 
@@ -37,9 +39,23 @@ from . import requirements as req
 from . import planner_versions
 
 PLANNER = plan_compile.PLANNER
-ROUNDS = 3
+ROUNDS = 5
+MAX_ROUNDS_CAP = 15
 TIMEOUT_S = 600
 PLAN_ID = re.compile(r'^plan-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$')
+
+
+def configured_max_rounds(default: int = ROUNDS) -> int:
+    """Clamp the configured round budget to the supported range."""
+    raw = os.environ.get('FACTORY_PLANNER_MAX_ROUNDS', '').strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return default
+    return max(1, min(MAX_ROUNDS_CAP, parsed))
+
 
 SYSTEM = """You are the planner of a software factory that optimizes inference engines.
 The host analyzes the TaskInput (intent.contract/2 YAML) against the live CC Library, resolves
@@ -238,9 +254,10 @@ def new_plan_id():
 class PlanningRun:
     """One planning run in its directory. ``status.json`` is rewritten on every step."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, rounds: int | None = None):
         self.directory = Path(directory)
-        self.status = dict(state='pending', round=0, rounds=ROUNDS, created=time.time())
+        budget = configured_max_rounds() if rounds is None else rounds
+        self.status = dict(state='pending', round=0, rounds=budget, created=time.time())
 
     @classmethod
     def load(cls, directory):
@@ -984,7 +1001,7 @@ async def synthesize(
     request_cc=None,
     cc_root=None,
     intent_run_id: str | None = None,
-    rounds=ROUNDS,
+    rounds: int | None = None,
     initial_feedback: dict | None = None,
     capsule_advice: list[dict] | None = None,
     compiler_version: str | None = None,
@@ -994,9 +1011,10 @@ async def synthesize(
     qualified_capsules: dict | None = None,
 ):
     """Plan one self-contained ``intent.contract/2`` ``task_input`` into ``directory``. Returns the final status."""
+    rounds = configured_max_rounds() if rounds is None else int(rounds)
     if compiler_version is None:
         _, compiler_version = planner_versions.head(planner_versions.registry())
-    run = PlanningRun(directory)
+    run = PlanningRun(directory, rounds=rounds)
     run.directory.mkdir(parents=True, exist_ok=True)
     plan_id = run.directory.name
     yaml_text = (
@@ -1239,9 +1257,10 @@ async def synthesize(
     )
 
 
-async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, rounds=ROUNDS,
+async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, rounds: int | None = None,
                  cc_lifecycle=None, qualified_capsules=None):
     """Resume after capability synthesis or with a refreshed lifecycle policy for a parked plan."""
+    rounds = configured_max_rounds() if rounds is None else int(rounds)
     run = PlanningRun.load(directory)
     if run.status.get('state') in {'succeeded', 'rejected'}:
         raise ValueError(f'Cannot resume planning run in terminal state {run.status.get("state")!r}')
