@@ -96,9 +96,10 @@ export function defaultSimplePlan(
   models: CockpitModelEntry[],
   targetProfile: HardwareProfileId = 'bluezone-sm89',
 ): SimpleOptimizationPlan {
-  const compatible = models.filter(
-    (m) => m.compatible_targets.length === 0 || m.compatible_targets.includes(targetProfile),
-  );
+  const compatible = models.filter((m) => {
+    const targets = Array.isArray(m?.compatible_targets) ? m.compatible_targets : [];
+    return targets.length === 0 || targets.includes(targetProfile);
+  });
   const sorted = sortModelsForTargetProfile(compatible.length > 0 ? compatible : models, targetProfile);
   const primary = sorted[0];
   const modelId = primary?.model_id ?? (targetProfile === 'bluezone-sm89' ? 'model/granite-4.0-h-tiny' : 'model/mimo-v2.6-flash-mopd');
@@ -185,9 +186,10 @@ export function parseOptimizeChatMessage(
   }
 
   // Match requested model against live catalog
-  const compatible = models.filter(
-    (m) => m.compatible_targets.length === 0 || m.compatible_targets.includes(targetProfile),
-  );
+  const compatible = models.filter((m) => {
+    const targets = Array.isArray(m?.compatible_targets) ? m.compatible_targets : [];
+    return targets.length === 0 || targets.includes(targetProfile);
+  });
   const sorted = sortModelsForTargetProfile(compatible.length > 0 ? compatible : models, targetProfile);
 
   let matchedModel: CockpitModelEntry | undefined;
@@ -328,7 +330,17 @@ export function deriveSimpleProgressState(
   }
 
   if (status === 'failed' || status === 'stopped_gracefully') {
-    const rawErr = campaign.error || lastAttempt?.reason || 'The optimization run did not complete.';
+    const rawErrVal: unknown = campaign.error || lastAttempt?.reason || 'The optimization run did not complete.';
+    const rawErr =
+      typeof rawErrVal === 'string'
+        ? rawErrVal
+        : rawErrVal && typeof rawErrVal === 'object'
+          ? String(
+              (rawErrVal as Record<string, unknown>).message ??
+                (rawErrVal as Record<string, unknown>).detail ??
+                JSON.stringify(rawErrVal),
+            )
+          : String(rawErrVal);
     const hint = describeWaveErrorRemediation({
       stage: lastAttempt?.stage,
       errorId: lastAttempt?.error_id,
@@ -526,9 +538,16 @@ export function extractBestSimpleResult(
   );
   const beforeTokS = bestWave.stock_baseline_decode!;
   const afterTokS = bestWave.best_decode_tok_s!;
-  const speedupX = bestWave.best_speedup_x ?? Number((afterTokS / beforeTokS).toFixed(2));
-  const bestCandidate = bestWave.candidates.find((c) => c.id === bestWave.best_candidate_id)
-    ?? bestWave.candidates.find((c) => c.decode_tok_s === afterTokS);
+  if (!Number.isFinite(beforeTokS) || !Number.isFinite(afterTokS) || beforeTokS <= 0 || afterTokS <= 0) {
+    return null;
+  }
+  const speedupX =
+    typeof bestWave.best_speedup_x === 'number' && Number.isFinite(bestWave.best_speedup_x)
+      ? bestWave.best_speedup_x
+      : Number((afterTokS / beforeTokS).toFixed(2));
+  const bestCands = Array.isArray(bestWave.candidates) ? bestWave.candidates : [];
+  const bestCandidate = bestCands.find((c) => c.id === bestWave.best_candidate_id)
+    ?? bestCands.find((c) => c.decode_tok_s === afterTokS);
   const parityVerified = bestCandidate?.parity === true && bestCandidate?.stage1 === true;
   const hwLabel = SIMPLE_HARDWARE_OPTIONS.find((h) => h.id === targetProfile)?.shortLabel ?? targetProfile;
 
@@ -564,14 +583,18 @@ export function extractRecentSimpleImprovements(
 
   for (const w of waves) {
     if (w.target_profile !== targetProfile) continue;
-    if (typeof w.best_decode_tok_s !== 'number' || w.best_decode_tok_s <= 0) continue;
-    if (typeof w.stock_baseline_decode !== 'number' || w.stock_baseline_decode <= 0) continue;
+    if (typeof w.best_decode_tok_s !== 'number' || !Number.isFinite(w.best_decode_tok_s) || w.best_decode_tok_s <= 0) continue;
+    if (typeof w.stock_baseline_decode !== 'number' || !Number.isFinite(w.stock_baseline_decode) || w.stock_baseline_decode <= 0) continue;
     const beforeTokS = w.stock_baseline_decode;
     const afterTokS = w.best_decode_tok_s;
-    const speedupX = w.best_speedup_x ?? Number((afterTokS / beforeTokS).toFixed(2));
+    const speedupX =
+      typeof w.best_speedup_x === 'number' && Number.isFinite(w.best_speedup_x)
+        ? w.best_speedup_x
+        : Number((afterTokS / beforeTokS).toFixed(2));
+    const wCands = Array.isArray(w.candidates) ? w.candidates : [];
     const bestCandidate =
-      w.candidates.find((c) => c.id === w.best_candidate_id) ??
-      w.candidates.find((c) => c.decode_tok_s === afterTokS);
+      wCands.find((c) => c.id === w.best_candidate_id) ??
+      wCands.find((c) => c.decode_tok_s === afterTokS);
     const parityVerified = bestCandidate?.parity === true && bestCandidate?.stage1 === true;
     rows.push({
       modelLabel: honestWaveModelLabel(w.model),

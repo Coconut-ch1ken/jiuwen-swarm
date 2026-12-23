@@ -1,4 +1,6 @@
 import type { CdrWaveSummary, WaveCdrReportPayload } from './cockpitApi';
+import { formatDimensionShape } from './cockpitModel';
+import { safeRenderText } from './CockpitErrorBoundary';
 
 export type CdrHeatmapViewMode = 'split' | 'predicted' | 'actual';
 
@@ -202,7 +204,7 @@ export function buildCdrHeatmapModel(
         speedup_x: null,
         parity: null,
         status: 'pruned',
-        rejectionReason: rej.reason || `Pruned (${rej.stage || 'filter'})`,
+        rejectionReason: safeRenderText(rej.reason, `Pruned (${safeRenderText(rej.stage, 'filter')})`),
       });
     }
   }
@@ -344,7 +346,9 @@ export function buildCdrHeatmapModel(
       id: 'raw',
       label: 'Raw Cartesian Pool',
       count: rawTotal,
-      deltaLabel: report.dimension_shape ? `Shape ${report.dimension_shape}` : 'C × D × R',
+      deltaLabel: formatDimensionShape(report.dimension_shape)
+        ? `Shape ${formatDimensionShape(report.dimension_shape)}`
+        : 'C × D × R',
       retentionPct: 100,
       accent: 'slate',
     },

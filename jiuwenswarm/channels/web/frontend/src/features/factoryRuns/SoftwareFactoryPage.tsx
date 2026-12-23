@@ -667,7 +667,7 @@ function IntentResourceDetails({ detail }: { detail: IntentDetail }) {
   const codeDigest = code?.tree_or_diff_sha256 || code?.manifest_sha256;
   const files: NonNullable<IntentWorkspaceResources['datasets']> = [...documents, ...datasets];
   const calls = detail.tool_calls ?? [];
-  const rounds = new Map(detail.rounds.map((round) => [round.round, round]));
+  const rounds = new Map((detail.rounds ?? []).map((round) => [round.round, round]));
   const numbers = [...new Set([...rounds.keys(), ...calls.map((call) => call.round)])].sort((a, b) => a - b);
   return (
     <>
@@ -1377,9 +1377,9 @@ function IntentCompilerStage({
                   {detail.status.error}
                 </p>
               )}
-              {detail.planner_problems.length > 0 && (
+              {(detail.planner_problems?.length ?? 0) > 0 && (
                 <div className="factory-error" style={{ marginTop: 10 }}>
-                  {detail.planner_problems.join('; ')}
+                  {(detail.planner_problems ?? []).join('; ')}
                 </div>
               )}
               {detail.stage0 && (
@@ -1888,13 +1888,13 @@ function SchedulerStage({
                         Plan: {detail.source_plan_id}
                       </a>
                     )}
-                    {detail.tlc_provenance.verification?.tlc?.passed && (
+                    {detail.tlc_provenance?.verification?.tlc?.passed && (
                       <span className="planner-badge is-good">
                         <ShieldCheck size={12} style={{ marginRight: 4, verticalAlign: '-2px' }} aria-hidden />
                         TLC Safety + Liveness Proven (Zero Downstream JVM)
                       </span>
                     )}
-                    {detail.tlc_provenance.execution_model?.max_parallel && (
+                    {detail.tlc_provenance?.execution_model?.max_parallel && (
                       <span className="planner-badge">
                         max_parallel={detail.tlc_provenance.execution_model.max_parallel}
                       </span>
@@ -1911,7 +1911,7 @@ function SchedulerStage({
                   <button
                     type="button"
                     className="planner-btn is-primary"
-                    disabled={busyAction || !detail.next_work.to_finalize?.length}
+                    disabled={busyAction || !detail.next_work?.to_finalize?.length}
                     onClick={() => void handleFinalize(undefined, false)}
                     data-testid="sf-scheduler-finalize-next"
                   >
@@ -1920,7 +1920,7 @@ function SchedulerStage({
                   <button
                     type="button"
                     className="planner-btn"
-                    disabled={busyAction || !detail.next_work.to_finalize?.length}
+                    disabled={busyAction || !detail.next_work?.to_finalize?.length}
                     onClick={() => void handleFinalize(undefined, true)}
                     data-testid="sf-scheduler-preview-next"
                   >
@@ -1978,18 +1978,18 @@ function SchedulerStage({
                   </h3>
                   <span
                     className={`planner-badge ${
-                      finalOutputs.terminal_decision.status === 'accepted'
+                      finalOutputs.terminal_decision?.status === 'accepted'
                         ? 'is-good'
-                        : finalOutputs.terminal_decision.status === 'rejected'
+                        : finalOutputs.terminal_decision?.status === 'rejected'
                           ? 'is-bad'
-                          : finalOutputs.terminal_decision.status === 'running'
+                          : finalOutputs.terminal_decision?.status === 'running'
                             ? 'is-info'
                             : 'is-warn'
                     }`}
                     data-testid="sf-final-terminal-status"
                   >
-                    Outcome: {finalOutputs.terminal_decision.status.toUpperCase()}
-                    {finalOutputs.terminal_decision.decision_rev
+                    Outcome: {String(finalOutputs.terminal_decision?.status ?? 'unknown').toUpperCase()}
+                    {finalOutputs.terminal_decision?.decision_rev
                       ? ` (rev ${finalOutputs.terminal_decision.decision_rev})`
                       : ''}
                   </span>
@@ -2057,7 +2057,7 @@ function SchedulerStage({
                             </>
                           )}
                         </dl>
-                        {finalOutputs.release.launch && Object.keys(finalOutputs.release.launch.arms).length > 0 && (
+                        {finalOutputs.release.launch?.arms && Object.keys(finalOutputs.release.launch.arms).length > 0 && (
                           <details style={{ marginTop: 4 }}>
                             <summary style={{ fontSize: 11.5, fontWeight: 600, cursor: 'pointer' }}>
                               Per-Arm Launch Config ({Object.keys(finalOutputs.release.launch.arms).join(', ')})
@@ -2100,23 +2100,23 @@ function SchedulerStage({
                         {finalOutputs.lab_report.summary && (
                           <small className="factory-muted">{finalOutputs.lab_report.summary}</small>
                         )}
-                        {finalOutputs.lab_report.arms.length > 0 && finalOutputs.lab_report.metrics.length > 0 && (
+                        {(finalOutputs.lab_report.arms?.length ?? 0) > 0 && (finalOutputs.lab_report.metrics?.length ?? 0) > 0 && (
                           <div style={{ overflowX: 'auto' }}>
                             <table className="sf-diff-table" data-testid="sf-final-lab-metrics-table">
                               <thead>
                                 <tr>
                                   <th>Arm</th>
-                                  {finalOutputs.lab_report.metrics.map((m) => (
+                                  {(finalOutputs.lab_report.metrics ?? []).map((m) => (
                                     <th key={m}><code>{m}</code></th>
                                   ))}
                                 </tr>
                               </thead>
                               <tbody>
-                                {finalOutputs.lab_report.arms.map((arm) => (
+                                {(finalOutputs.lab_report.arms ?? []).map((arm) => (
                                   <tr key={arm}>
                                     <td><code>{arm}</code></td>
-                                    {finalOutputs.lab_report!.metrics.map((m) => {
-                                      const cell = finalOutputs.lab_report!.per_arm_metrics[arm]?.[m];
+                                    {(finalOutputs.lab_report?.metrics ?? []).map((m) => {
+                                      const cell = finalOutputs.lab_report?.per_arm_metrics?.[arm]?.[m];
                                       return (
                                         <td key={`${arm}-${m}`}>
                                           {cell && cell.value !== null && cell.value !== undefined
@@ -2131,9 +2131,9 @@ function SchedulerStage({
                             </table>
                           </div>
                         )}
-                        {finalOutputs.lab_report.checks.length > 0 && (
+                        {(finalOutputs.lab_report.checks?.length ?? 0) > 0 && (
                           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
-                            {finalOutputs.lab_report.checks.map((chk, idx) => (
+                            {(finalOutputs.lab_report.checks ?? []).map((chk, idx) => (
                               <span
                                 key={`${chk.test_id}-${chk.check}-${idx}`}
                                 className={`planner-badge ${
@@ -2227,9 +2227,9 @@ function SchedulerStage({
                 <div className="sf-frontier-col">
                   <h4>
                     <span>{t('softwareFactory.scheduler.frontier.toFinalize')}</span>
-                    <span className="planner-badge is-info">{detail.next_work.to_finalize?.length ?? 0}</span>
+                    <span className="planner-badge is-info">{detail.next_work?.to_finalize?.length ?? 0}</span>
                   </h4>
-                  {(detail.next_work.to_finalize ?? []).map((entry) => {
+                  {(detail.next_work?.to_finalize ?? []).map((entry) => {
                     const nid = frontierNodeId(entry);
                     const obj = typeof entry === 'object' ? entry.objective : undefined;
                     return (
@@ -2289,9 +2289,9 @@ function SchedulerStage({
                 <div className="sf-frontier-col">
                   <h4>
                     <span>{t('softwareFactory.scheduler.frontier.runnable')}</span>
-                    <span className="planner-badge is-good">{detail.next_work.runnable?.length ?? 0}</span>
+                    <span className="planner-badge is-good">{detail.next_work?.runnable?.length ?? 0}</span>
                   </h4>
-                  {(detail.next_work.runnable ?? []).map((entry) => {
+                  {(detail.next_work?.runnable ?? []).map((entry) => {
                     const nid = frontierNodeId(entry);
                     const obj = typeof entry === 'object' ? entry.objective : undefined;
                     return (
@@ -2328,9 +2328,9 @@ function SchedulerStage({
                 <div className="sf-frontier-col">
                   <h4>
                     <span>{t('softwareFactory.scheduler.frontier.waiting')}</span>
-                    <span className="planner-badge">{Object.keys(detail.next_work.waiting ?? {}).length}</span>
+                    <span className="planner-badge">{Object.keys(detail.next_work?.waiting ?? {}).length}</span>
                   </h4>
-                  {Object.entries(detail.next_work.waiting ?? {}).map(([nid, reason]) => (
+                  {Object.entries(detail.next_work?.waiting ?? {}).map(([nid, reason]) => (
                     <div
                       key={nid}
                       className={`sf-node-chip ${selectedNodeId === nid ? 'is-selected' : ''}`}
@@ -2348,8 +2348,8 @@ function SchedulerStage({
                   {(() => {
                     const heldIds = Array.from(
                       new Set([
-                        ...(detail.next_work.held ?? []),
-                        ...detail.nodes.filter((n) => Boolean(n.hold)).map((n) => n.node_id),
+                        ...(detail.next_work?.held ?? []),
+                        ...(detail.nodes ?? []).filter((n) => Boolean(n.hold)).map((n) => n.node_id),
                       ]),
                     );
                     return (
@@ -2359,7 +2359,7 @@ function SchedulerStage({
                             {t('softwareFactory.scheduler.frontier.done')} / {t('softwareFactory.scheduler.frontier.held')}
                           </span>
                           <span className="planner-badge">
-                            {(detail.next_work.done?.length ?? 0) + heldIds.length}
+                            {(detail.next_work?.done?.length ?? 0) + heldIds.length}
                           </span>
                         </h4>
                         {heldIds.map((nid) => (
@@ -2383,7 +2383,7 @@ function SchedulerStage({
                             </button>
                           </div>
                         ))}
-                        {(detail.next_work.done ?? []).map((nid) => (
+                        {(detail.next_work?.done ?? []).map((nid) => (
                           <div key={`done-${nid}`} className="sf-node-chip" onClick={() => setSelectedNodeId(nid)}>
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                               <code>{nid}</code>
@@ -2416,15 +2416,15 @@ function SchedulerStage({
                   </span>
                 </div>
 
-                {selectedNode.bound_ccs.length > 0 && (
+                {(selectedNode.bound_ccs?.length ?? 0) > 0 && (
                   <div style={{ marginBottom: 14 }}>
                     <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
                       {t('softwareFactory.scheduler.boundCcs')}
                     </strong>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                      {selectedNode.bound_ccs.map((ccId) => {
+                      {(selectedNode.bound_ccs ?? []).map((ccId) => {
                         const cname = capsuleNameById.get(ccId);
-                        const ver = selectedNode.cc_versions[ccId];
+                        const ver = selectedNode.cc_versions?.[ccId];
                         return cname ? (
                           <a key={ccId} href={capsuleHref(cname)} className="planner-badge is-good">
                             {ccId}
@@ -2481,13 +2481,13 @@ function SchedulerStage({
                   </div>
                 )}
 
-                {selectedNode.refusals.length > 0 && (
+                {(selectedNode.refusals?.length ?? 0) > 0 && (
                   <div className="factory-error" style={{ marginBottom: 12 }}>
-                    <strong>Refusals ({selectedNode.refusals.length}):</strong>
+                    <strong>Refusals ({selectedNode.refusals?.length ?? 0}):</strong>
                     <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
-                      {selectedNode.refusals.map((ref) => (
+                      {(selectedNode.refusals ?? []).map((ref) => (
                         <li key={ref.id}>
-                          {ref.problems.join('; ')}
+                          {(ref.problems ?? []).join('; ')}
                         </li>
                       ))}
                     </ul>

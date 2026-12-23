@@ -64,9 +64,10 @@ export function resolvePlanForTargetSwitch(
 ): SimpleOptimizationPlan {
   const nextDefault = defaultSimplePlan(models, nextTarget);
   const currentEntry = models.find((m) => m.model_id === prev.modelId);
+  const currentTargets = Array.isArray(currentEntry?.compatible_targets) ? currentEntry.compatible_targets : [];
   const isCurrentCompatible = Boolean(
     currentEntry &&
-      (currentEntry.compatible_targets.length === 0 || currentEntry.compatible_targets.includes(nextTarget)),
+      (currentTargets.length === 0 || currentTargets.includes(nextTarget)),
   );
   const modelId = isCurrentCompatible ? prev.modelId : nextDefault.modelId;
   const modelLabel = isCurrentCompatible ? (currentEntry?.label ?? prev.modelLabel) : nextDefault.modelLabel;
@@ -164,9 +165,10 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
 
   const compatibleModels = useMemo(() => {
     const all = catalog?.models ?? [];
-    const matching = all.filter(
-      (m) => m.compatible_targets.length === 0 || m.compatible_targets.includes(plan.targetProfile),
-    );
+    const matching = all.filter((m) => {
+      const targets = Array.isArray(m?.compatible_targets) ? m.compatible_targets : [];
+      return targets.length === 0 || targets.includes(plan.targetProfile);
+    });
     return sortModelsForTargetProfile(matching.length > 0 ? matching : all, plan.targetProfile);
   }, [catalog, plan.targetProfile]);
 
@@ -1238,17 +1240,18 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                   <span style={{ fontSize: 11, fontWeight: 500, color: '#64748b' }}>
                     Viewing:{' '}
                     <code className="ck-mono" style={{ color: '#0f172a', fontWeight: 700 }}>
-                      {activeCampaign.campaign_id.length > 18
-                        ? `${activeCampaign.campaign_id.slice(0, 18)}…`
-                        : activeCampaign.campaign_id}
+                      {String(activeCampaign.campaign_id ?? '').length > 18
+                        ? `${String(activeCampaign.campaign_id ?? '').slice(0, 18)}…`
+                        : String(activeCampaign.campaign_id ?? 'run')}
                     </code>
                   </span>
                 )}
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 {stripCampaigns.map((c) => {
+                  const cid = String(c.campaign_id ?? '');
                   const isFocused = activeCampaign?.campaign_id === c.campaign_id;
-                  const shortId = c.campaign_id.length > 18 ? `${c.campaign_id.slice(0, 18)}…` : c.campaign_id;
+                  const shortId = cid.length > 18 ? `${cid.slice(0, 18)}…` : cid;
                   const fifoIdx = queuedOrderIds.indexOf(c.campaign_id);
                   const queueIdx = c.status === 'queued'
                     ? (fifoIdx >= 0 ? fifoIdx : queuedCampaigns.findIndex((q) => q.campaign_id === c.campaign_id))

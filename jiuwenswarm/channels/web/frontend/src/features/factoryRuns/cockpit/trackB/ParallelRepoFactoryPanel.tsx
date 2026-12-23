@@ -348,11 +348,11 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                     <div className="ck-tb-run-top">
                       <span className="ck-mono ck-tb-run-id">{item.run_id}</span>
                       <span className={`ck-pill ${statusPillClass(item.status)}`} style={{ fontSize: 10 }}>
-                        {item.status.toUpperCase()}
+                        {String(item.status ?? 'unknown').toUpperCase()}
                       </span>
                     </div>
                     <div className="ck-tb-run-repo ck-mono" title={item.repo_url}>
-                      {item.repo_url.replace(/^https?:\/\/github\.com\//, '')}
+                      {String(item.repo_url ?? '').replace(/^https?:\/\/github\.com\//, '')}
                     </div>
                     <div className="ck-tb-run-meta">
                       <span>Stage: {item.current_stage}</span>
@@ -498,10 +498,10 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                     <Loader2 size={18} className="ck-spin" color="#2563eb" aria-hidden />
                     <div>
                       <strong>
-                        Executing {run.stages.find((s) => s.status === 'running')?.stage_label ?? run.current_stage}
+                        Executing {(run.stages ?? []).find((s) => s.status === 'running')?.stage_label ?? run.current_stage}
                       </strong>
                       <div style={{ fontSize: 11.2, color: '#475569', marginTop: 2 }}>
-                        {run.stages.find((s) => s.status === 'running')?.detail ||
+                        {(run.stages ?? []).find((s) => s.status === 'running')?.detail ||
                           'Pipeline running across local synthesis and remote x86_64 verification…'}
                       </div>
                     </div>
@@ -624,7 +624,7 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                         <div className="ck-tb-exec-verdict-main ck-mono">
                           {cart?.speedup_e2e_incl_restore != null
                             ? `${cart.speedup_e2e_incl_restore}× Faster First Response`
-                            : report.outcome.toUpperCase()}
+                            : String(report.outcome ?? 'unknown').toUpperCase()}
                         </div>
                         <div className="ck-tb-exec-verdict-sub">
                           {execSummary.e2eTtftReductionPct != null && `↓${execSummary.e2eTtftReductionPct}% latency`}
@@ -1031,7 +1031,7 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                         </tr>
                       </thead>
                       <tbody>
-                        {run.gap_matrix.subsystems.map((sub) => (
+                        {(run.gap_matrix.subsystems ?? []).map((sub) => (
                           <tr key={sub.subsystem}>
                             <td>
                               <strong>{sub.subsystem}</strong>

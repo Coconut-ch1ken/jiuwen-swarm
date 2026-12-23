@@ -45,10 +45,10 @@ export function defaultModelForProvider(
   provider: ModelProviderId,
 ): string {
   if (snapshot) {
-    if (snapshot.routing.default_provider === provider && snapshot.routing.default_model) {
+    if (snapshot.routing?.default_provider === provider && snapshot.routing?.default_model) {
       return snapshot.routing.default_model;
     }
-    const list = snapshot.providers[provider]?.models ?? [];
+    const list = snapshot.providers?.[provider]?.models ?? [];
     if (list.length > 0) return list[0];
   }
   return provider === 'gemini' ? 'gemini-3.1-pro-preview' : 'gpt-6.2-sol';
@@ -72,12 +72,12 @@ export function activePoolSummary(snapshot: ModelProvidersSnapshot | null): {
       pillText: 'Settings',
     };
   }
-  const activeProvider = snapshot.summary.active_default_provider ?? snapshot.routing.default_provider ?? 'codex';
-  const activeModel = snapshot.summary.active_default_model ?? snapshot.routing.default_model ?? defaultModelForProvider(snapshot, activeProvider);
-  const activeSt = snapshot.providers[activeProvider];
+  const activeProvider = snapshot.summary?.active_default_provider ?? snapshot.routing?.default_provider ?? 'codex';
+  const activeModel = snapshot.summary?.active_default_model ?? snapshot.routing?.default_model ?? defaultModelForProvider(snapshot, activeProvider);
+  const activeSt = snapshot.providers?.[activeProvider];
   const activeReady = Boolean(activeSt && (activeSt.state === 'ready' || activeSt.logged_in));
-  const readyCount = snapshot.summary.ready_count ?? 0;
-  const totalCount = snapshot.summary.total_count ?? 2;
+  const readyCount = snapshot.summary?.ready_count ?? 0;
+  const totalCount = snapshot.summary?.total_count ?? 2;
   return {
     readyCount,
     totalCount,
@@ -88,9 +88,15 @@ export function activePoolSummary(snapshot: ModelProvidersSnapshot | null): {
   };
 }
 
-export function providerErrorHint(code: string | null | undefined, provider: ModelProviderId): string | null {
+export function providerErrorHint(code: unknown, provider: ModelProviderId): string | null {
   if (!code) return null;
-  const clean = code.trim();
+  const clean = typeof code === 'string'
+    ? code.trim()
+    : Array.isArray(code)
+      ? code.map((item) => (item && typeof item === 'object' && 'msg' in item ? String((item as Record<string, unknown>).msg) : String(item))).join('; ').trim()
+      : typeof code === 'object'
+        ? String((code as Record<string, unknown>).message ?? (code as Record<string, unknown>).detail ?? JSON.stringify(code)).trim()
+        : String(code).trim();
   if (!clean) return null;
   if (clean === 'CLI_NOT_INSTALLED') {
     return provider === 'gemini'

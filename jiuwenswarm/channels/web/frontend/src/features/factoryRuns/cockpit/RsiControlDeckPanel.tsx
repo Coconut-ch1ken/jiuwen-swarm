@@ -400,11 +400,11 @@ export function RsiControlDeckPanel({
             <span>Direction</span>
             <span className="ck-mono" style={{ fontSize: 10.5 }}>{slot.direction}</span>
           </div>
-          {slot.prerequisites.length > 0 && (
+          {(slot.prerequisites?.length ?? 0) > 0 && (
             <div style={{ marginTop: 8, fontSize: 10.5, color: '#64748b' }}>
               <strong>Prerequisites:</strong>
               <ul style={{ margin: '4px 0 0 16px', padding: 0 }}>
-                {slot.prerequisites.slice(0, 3).map((p, i) => (
+                {(slot.prerequisites ?? []).slice(0, 3).map((p, i) => (
                   <li key={i}>{p}</li>
                 ))}
               </ul>

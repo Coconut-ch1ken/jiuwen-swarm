@@ -2,6 +2,7 @@
  * Typed client for the unified 3-Loop Software Factory Cockpit BFF (/api/factory/cockpit/*).
  */
 import { getApiBase } from '../../../utils/env';
+import { safeRenderText } from './CockpitErrorBoundary';
 
 export type CapabilityStatus =
   | 'live'
@@ -424,7 +425,7 @@ export interface CdrWaveSummary {
   label: string;
   campaign_group?: string | null;
   objective: string;
-  dimension_shape: string;
+  dimension_shape: string | { C: number; D: number; R: number };
   target_profile: string;
   model: string;
   parent_winner: string | null;
@@ -459,7 +460,7 @@ export interface CdrWaveProgressionPoint {
   wave_id: string;
   label: string;
   campaign_group?: string | null;
-  dimension_shape: string;
+  dimension_shape: string | { C: number; D: number; R: number };
   parent_winner: string | null;
   target_profile: string;
   model: string;
@@ -977,8 +978,14 @@ const candidate = fields({
   stock_comparison: optional(nullable(stockComparison)), kernel_profile: optional(kernelSummary),
 } satisfies FieldChecks<CdrWaveCandidate>);
 const artifact = fields({ name: string, kind: string, label: string, scope: optional(string) });
+const dimensionShapeValue = (value: unknown): boolean =>
+  string(value) ||
+  (isRecord(value) &&
+    number(value.C) &&
+    number(value.D) &&
+    number(value.R));
 const waveDisplay = {
-  wave_id: string, label: string, dimension_shape: string, target_profile: string, model: string,
+  wave_id: string, label: string, dimension_shape: dimensionShapeValue, target_profile: string, model: string,
   campaign_group: optionalText,
   parent_winner: nullable(string), best_candidate_id: nullable(string), best_quant: nullable(string),
   best_decode_tok_s: nullable(number), best_speedup_x: nullable(number), best_vram_mib: nullable(number),
@@ -1241,7 +1248,7 @@ export interface WaveCdrReportPayload {
   target_profile?: string;
   status?: string;
   deliveries_budget: number;
-  dimension_shape?: string;
+  dimension_shape?: string | { C: number; D: number; R: number };
   disjoint_globs_verified?: boolean | null;
   slots: CdrSlotSummary[];
   funnel: CdrFunnelSummary;
@@ -1421,11 +1428,13 @@ export const cockpitApi = {
     );
   },
 
-  custodyDownloadUrl(downloadUrl: string): string {
-    if (downloadUrl.startsWith('http://') || downloadUrl.startsWith('https://')) {
-      return downloadUrl;
+  custodyDownloadUrl(downloadUrl: string | null | undefined): string {
+    const clean = typeof downloadUrl === 'string' ? downloadUrl.trim() : '';
+    if (!clean) return '#';
+    if (clean.startsWith('http://') || clean.startsWith('https://')) {
+      return clean;
     }
-    return apiUrl(downloadUrl);
+    return apiUrl(clean);
   },
 
   postRsiOrchestration(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -1529,7 +1538,7 @@ export const cockpitApi = {
     return {
       ok: false,
       status: resp.status,
-      detail: body.detail || body.error || `HTTP ${resp.status}`,
+      detail: safeRenderText(body.detail ?? body.error, `HTTP ${resp.status}`) || `HTTP ${resp.status}`,
     };
   },
 
@@ -1579,8 +1588,8 @@ export const cockpitApi = {
       ok?: boolean;
       entry?: Record<string, unknown> & { model_id?: string; pack_id?: string; label?: string; architecture?: string; gguf_inspection?: GgufInspectionSummary | null };
       catalog?: CockpitModelCatalogPayload;
-      detail?: string;
-      error?: string;
+      detail?: unknown;
+      error?: unknown;
     };
     if (resp.ok) {
       return { ok: true, status: resp.status, entry: body.entry, catalog: body.catalog };
@@ -1588,7 +1597,7 @@ export const cockpitApi = {
     return {
       ok: false,
       status: resp.status,
-      detail: body.detail || body.error || `HTTP ${resp.status}`,
+      detail: safeRenderText(body.detail ?? body.error, `HTTP ${resp.status}`) || `HTTP ${resp.status}`,
     };
   },
 
@@ -1603,14 +1612,14 @@ export const cockpitApi = {
       },
       body: JSON.stringify(payload),
     });
-    const body = (await resp.json().catch(() => ({}))) as CcIngestPreviewPayload & { detail?: string; error?: string };
+    const body = (await resp.json().catch(() => ({}))) as CcIngestPreviewPayload & { detail?: unknown; error?: unknown };
     if (resp.ok) {
       return { ok: true, status: resp.status, preview: body };
     }
     return {
       ok: false,
       status: resp.status,
-      detail: body.detail || body.error || `HTTP ${resp.status}`,
+      detail: safeRenderText(body.detail ?? body.error, `HTTP ${resp.status}`) || `HTTP ${resp.status}`,
     };
   },
 
@@ -1632,7 +1641,7 @@ export const cockpitApi = {
         },
         body: JSON.stringify(payload),
       });
-      const body = (await resp.json().catch(() => ({}))) as RemoteLabTestResult & { detail?: string };
+      const body = (await resp.json().catch(() => ({}))) as RemoteLabTestResult & { detail?: unknown };
       if (resp.status === 401 || resp.status === 403) {
         return {
           ok: false,
@@ -1640,7 +1649,7 @@ export const cockpitApi = {
           auth_ok: false,
           status: 'read_only',
           error:
-            body.detail ||
+            safeRenderText(body.detail, '') ||
             'Connection testing is disabled on read-only preview ports. Open the operator Cockpit (--allow-writes) to connect a remote Lab.',
         };
       }
@@ -1650,10 +1659,29 @@ export const cockpitApi = {
           reachable: false,
           auth_ok: false,
           status: 'unreachable',
-          error: body.error || body.detail || `Connection test failed (HTTP ${resp.status}).`,
+          error:
+            safeRenderText(body.error ?? body.detail, '') ||
+            `Connection test failed (HTTP ${resp.status}).`,
         };
       }
-      return body;
+      return {
+        ...body,
+        summary: body.summary != null ? safeRenderText(body.summary, '') : body.summary,
+        error: body.error != null ? safeRenderText(body.error, '') : body.error,
+        model_endpoint_status: body.model_endpoint_status
+          ? {
+              ...body.model_endpoint_status,
+              summary:
+                body.model_endpoint_status.summary != null
+                  ? safeRenderText(body.model_endpoint_status.summary, '')
+                  : body.model_endpoint_status.summary,
+              error:
+                body.model_endpoint_status.error != null
+                  ? safeRenderText(body.model_endpoint_status.error, '')
+                  : body.model_endpoint_status.error,
+            }
+          : body.model_endpoint_status,
+      };
     } catch {
       return {
         ok: false,
@@ -1679,14 +1707,14 @@ export const cockpitApi = {
         },
         body: JSON.stringify(payload),
       });
-      const body = (await resp.json().catch(() => ({}))) as { ok?: boolean; config?: RemoteLabConfig; detail?: string };
+      const body = (await resp.json().catch(() => ({}))) as { ok?: boolean; config?: RemoteLabConfig; detail?: unknown };
       if (resp.ok) {
         return { ok: true, status: resp.status, config: body.config };
       }
       return {
         ok: false,
         status: resp.status,
-        detail: body.detail || `Could not save Lab connection (HTTP ${resp.status}).`,
+        detail: safeRenderText(body.detail, '') || `Could not save Lab connection (HTTP ${resp.status}).`,
       };
     } catch {
       return {
@@ -1711,7 +1739,7 @@ export const cockpitApi = {
       const body = (await resp.json().catch(() => ({}))) as {
         ok?: boolean;
         status?: Partial<ModelProviderStatus>;
-        detail?: string;
+        detail?: unknown;
       };
       if (resp.status === 401 || resp.status === 403) {
         return {
@@ -1719,7 +1747,7 @@ export const cockpitApi = {
           status: resp.status,
           readOnly: true,
           detail:
-            body.detail ||
+            safeRenderText(body.detail, '') ||
             'Account sign-in is disabled on read-only preview ports. Open the writable operator Cockpit to sign in.',
         };
       }
@@ -1727,7 +1755,7 @@ export const cockpitApi = {
         return {
           ok: false,
           status: resp.status,
-          detail: body.detail || `Could not start ${provider} sign-in (HTTP ${resp.status}).`,
+          detail: safeRenderText(body.detail, '') || `Could not start ${provider} sign-in (HTTP ${resp.status}).`,
         };
       }
       return { ok: true, status: resp.status, provider, providerStatus: body.status };
@@ -1749,13 +1777,13 @@ export const cockpitApi = {
       const body = (await resp.json().catch(() => ({}))) as {
         ok?: boolean;
         status?: Partial<ModelProviderStatus>;
-        detail?: string;
+        detail?: unknown;
       };
       if (resp.status === 401 || resp.status === 403) {
-        return { ok: false, status: resp.status, readOnly: true, detail: body.detail || 'Read-only Cockpit cannot save credentials.' };
+        return { ok: false, status: resp.status, readOnly: true, detail: safeRenderText(body.detail, '') || 'Read-only Cockpit cannot save credentials.' };
       }
       if (!resp.ok) {
-        return { ok: false, status: resp.status, detail: body.detail || `Could not finish sign-in (HTTP ${resp.status}).` };
+        return { ok: false, status: resp.status, detail: safeRenderText(body.detail, '') || `Could not finish sign-in (HTTP ${resp.status}).` };
       }
       return { ok: true, status: resp.status, provider, providerStatus: body.status };
     } catch {
@@ -1773,9 +1801,9 @@ export const cockpitApi = {
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify(loginAttemptId ? { login_attempt_id: loginAttemptId } : {}),
       });
-      const body = (await resp.json().catch(() => ({}))) as { status?: Partial<ModelProviderStatus>; detail?: string };
+      const body = (await resp.json().catch(() => ({}))) as { status?: Partial<ModelProviderStatus>; detail?: unknown };
       if (!resp.ok) {
-        return { ok: false, status: resp.status, readOnly: resp.status === 403, detail: body.detail || `Cancel failed (HTTP ${resp.status}).` };
+        return { ok: false, status: resp.status, readOnly: resp.status === 403, detail: safeRenderText(body.detail, '') || `Cancel failed (HTTP ${resp.status}).` };
       }
       return { ok: true, status: resp.status, provider, providerStatus: body.status };
     } catch {
@@ -1790,9 +1818,9 @@ export const cockpitApi = {
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: '{}',
       });
-      const body = (await resp.json().catch(() => ({}))) as { status?: Partial<ModelProviderStatus>; detail?: string };
+      const body = (await resp.json().catch(() => ({}))) as { status?: Partial<ModelProviderStatus>; detail?: unknown };
       if (!resp.ok) {
-        return { ok: false, status: resp.status, readOnly: resp.status === 403, detail: body.detail || `Sign out failed (HTTP ${resp.status}).` };
+        return { ok: false, status: resp.status, readOnly: resp.status === 403, detail: safeRenderText(body.detail, '') || `Sign out failed (HTTP ${resp.status}).` };
       }
       return { ok: true, status: resp.status, provider, providerStatus: body.status };
     } catch {
@@ -1807,17 +1835,17 @@ export const cockpitApi = {
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ api_key: apiKey }),
       });
-      const body = (await resp.json().catch(() => ({}))) as { status?: Partial<ModelProviderStatus>; detail?: string };
+      const body = (await resp.json().catch(() => ({}))) as { status?: Partial<ModelProviderStatus>; detail?: unknown };
       if (resp.status === 401 || resp.status === 403) {
         return {
           ok: false,
           status: resp.status,
           readOnly: true,
-          detail: body.detail || 'Saving API keys is disabled on read-only preview ports.',
+          detail: safeRenderText(body.detail, '') || 'Saving API keys is disabled on read-only preview ports.',
         };
       }
       if (!resp.ok) {
-        return { ok: false, status: resp.status, detail: body.detail || `Could not save API key (HTTP ${resp.status}).` };
+        return { ok: false, status: resp.status, detail: safeRenderText(body.detail, '') || `Could not save API key (HTTP ${resp.status}).` };
       }
       return { ok: true, status: resp.status, provider, providerStatus: body.status };
     } catch {
@@ -1832,7 +1860,7 @@ export const cockpitApi = {
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify(model ? { model } : {}),
       });
-      const body = (await resp.json().catch(() => ({}))) as ModelProviderTestResult & { detail?: string };
+      const body = (await resp.json().catch(() => ({}))) as ModelProviderTestResult & { detail?: unknown };
       if (resp.status === 401 || resp.status === 403) {
         return {
           ok: false,
@@ -1840,7 +1868,7 @@ export const cockpitApi = {
           model: model || '',
           readOnly: true,
           error_code: 'READ_ONLY',
-          detail: body.detail || 'Connection testing is disabled on read-only preview ports.',
+          detail: safeRenderText(body.detail, '') || 'Connection testing is disabled on read-only preview ports.',
           remediation: 'Open the writable operator Cockpit (--allow-writes) to run live account probes.',
         };
       }
@@ -1850,10 +1878,13 @@ export const cockpitApi = {
           provider,
           model: model || '',
           error_code: `HTTP_${resp.status}`,
-          detail: body.detail || `Test failed (HTTP ${resp.status}).`,
+          detail: safeRenderText(body.detail, '') || `Test failed (HTTP ${resp.status}).`,
         };
       }
-      return body;
+      return {
+        ...body,
+        detail: body.detail != null ? safeRenderText(body.detail, '') : body.detail,
+      };
     } catch {
       return {
         ok: false,
@@ -1880,18 +1911,18 @@ export const cockpitApi = {
       const body = (await resp.json().catch(() => ({}))) as {
         ok?: boolean;
         snapshot?: ModelProvidersSnapshot;
-        detail?: string;
+        detail?: unknown;
       };
       if (resp.status === 401 || resp.status === 403) {
         return {
           ok: false,
           status: resp.status,
           readOnly: true,
-          detail: body.detail || 'Changing the active model is disabled on read-only preview ports.',
+          detail: safeRenderText(body.detail, '') || 'Changing the active model is disabled on read-only preview ports.',
         };
       }
       if (!resp.ok) {
-        return { ok: false, status: resp.status, detail: body.detail || `Could not save model choice (HTTP ${resp.status}).` };
+        return { ok: false, status: resp.status, detail: safeRenderText(body.detail, '') || `Could not save model choice (HTTP ${resp.status}).` };
       }
       return { ok: true, status: resp.status, snapshot: body.snapshot };
     } catch {

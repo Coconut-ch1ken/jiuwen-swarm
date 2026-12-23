@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CapsulesWorkspace } from './CapsulesWorkspace';
 import { SoftwareFactoryPage } from './SoftwareFactoryPage';
+import { CockpitErrorBoundary } from './cockpit/CockpitErrorBoundary';
 import { navigationSection, readFactoryLocation, type FactoryEntry } from './softwareFactoryNav';
 
 const defaultEntry: FactoryEntry = { view: 'optimize' };
@@ -25,11 +26,16 @@ export function TailnetCockpit() {
 
   return (
     <main className="flex h-screen min-h-0 flex-col" data-testid="factory-runs-tailnet-shell">
-      {navigationSection(entry) === 'capabilityCapsules' ? (
-        <CapsulesWorkspace entry={entry} />
-      ) : (
-        <SoftwareFactoryPage entry={entry} />
-      )}
+      <CockpitErrorBoundary
+        scope={navigationSection(entry) === 'capabilityCapsules' ? 'Capability Capsules' : 'Software Factory Cockpit'}
+        resetKeys={[entry.view, 'loop' in entry ? entry.loop : '', 'stage' in entry ? entry.stage : '']}
+      >
+        {navigationSection(entry) === 'capabilityCapsules' ? (
+          <CapsulesWorkspace entry={entry} />
+        ) : (
+          <SoftwareFactoryPage entry={entry} />
+        )}
+      </CockpitErrorBoundary>
     </main>
   );
 }

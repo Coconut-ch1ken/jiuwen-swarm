@@ -116,11 +116,13 @@ export function CockpitKpiBar({
           <div className="ck-kpi-val" style={{ color: '#991b1b' }}>
             {isBluezoneSm89 && bestWaveCandidate ? (
               <>
-                {bestWaveCandidate.decode_tok_s?.toFixed(2)} tok/s{' '}
+                {typeof bestWaveCandidate.decode_tok_s === 'number' && Number.isFinite(bestWaveCandidate.decode_tok_s)
+                  ? `${bestWaveCandidate.decode_tok_s.toFixed(2)} tok/s`
+                  : '—'}{' '}
                 <span style={{ fontSize: 12, fontWeight: 700, color: '#059669', whiteSpace: 'nowrap' }}>
-                  {bestWaveCandidate.speedup_x !== null
+                  {typeof bestWaveCandidate.speedup_x === 'number' && Number.isFinite(bestWaveCandidate.speedup_x)
                     ? `(${bestWaveCandidate.speedup_x.toFixed(3)}× stock)`
-                    : `(${bestWaveCandidate.quant})`}
+                    : `(${bestWaveCandidate.quant ?? '—'})`}
                 </span>
               </>
             ) : (
