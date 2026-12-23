@@ -12,6 +12,7 @@ import {
 
 interface ThreeLoopFlywheelCanvasProps {
   snapshot: CockpitSnapshot | null;
+  labLive: boolean;
   selectedPoint: LiveBenchmarkPoint | null;
   selectedLineage: CockpitLineage | null;
   activeStep: number;
@@ -23,6 +24,7 @@ interface ThreeLoopFlywheelCanvasProps {
 
 export function ThreeLoopFlywheelCanvas({
   snapshot,
+  labLive,
   selectedPoint,
   selectedLineage,
   activeStep,
@@ -398,7 +400,7 @@ export function ThreeLoopFlywheelCanvas({
               LAB · HARDWARE TRUTH
             </text>
             <text x="794" y="53" textAnchor="end" fill="#a7f3d0" fontSize="8.8" fontWeight="800">
-              {p === 1 ? `${stepObj.short.toUpperCase()} ●` : snapshot?.kpi.lab.status === 'live' ? 'LIVE' : 'STANDBY'}
+              {p === 1 ? `${stepObj.short.toUpperCase()} ●` : labLive ? 'LIVE' : 'STANDBY'}
             </text>
             <text x="572" y="81" fontSize="10.8" fontWeight="750">
               <tspan fill={s === 3 ? '#34d399' : completedStep >= 3 ? '#6ee7b7' : '#94a3b8'}>

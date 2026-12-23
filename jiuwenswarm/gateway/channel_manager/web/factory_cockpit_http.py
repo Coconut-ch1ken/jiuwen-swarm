@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import re
-import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -114,7 +113,6 @@ class FactoryCockpitService:
             factory_service=factory_service,
             extra_store_dirs=[wave_executor.root] if wave_executor is not None else None,
         )
-        self.lab_adapter = lab_adapter or LabBridgeAdapter()
         self.rsi_adapter = rsi_adapter or RsiBridgeAdapter()
         self.slot_registry = slot_registry or default_slot_registry()
         self.continuous_controller = ContinuousRunController(
@@ -122,12 +120,16 @@ class FactoryCockpitService:
         )
         self.aggregator = CockpitAggregator(
             factory_adapter=self.factory_adapter,
-            lab_adapter=self.lab_adapter,
+            lab_adapter=lab_adapter or LabBridgeAdapter(),
             rsi_adapter=self.rsi_adapter,
             slot_registry=self.slot_registry,
             continuous_controller=self.continuous_controller,
         )
         self._model_pool = model_pool
+
+    @property
+    def lab_adapter(self) -> LabBridgeAdapter:
+        return self.aggregator.lab
 
     def _get_model_pool(self):
         if self._model_pool is None:
@@ -527,6 +529,8 @@ class FactoryCockpitService:
             return None, f'Enter a {field} starting with http:// or https://.'
         try:
             parsed = urlsplit(url)
+            if parsed.port == 0 or parsed.query or parsed.fragment or any(c.isspace() for c in url):
+                raise ValueError
         except ValueError:
             return None, f'Invalid {field}. Use http://<host>:<port> or https://<host>.'
         if parsed.scheme not in {'http', 'https'} or not parsed.hostname:
@@ -542,13 +546,9 @@ class FactoryCockpitService:
         return Path.home() / '.jiuwenswarm' / 'cockpit-remote-lab.json'
 
     def remote_lab_config(self) -> dict[str, Any]:
-        lab_url = self.lab_adapter._resolved_url() or ''
-        has_token = bool(
-            self.lab_adapter._explicit_token
-            or os.environ.get('FACTORY_LAB_TOKEN')
-            or os.environ.get('FACTORY_LAB_TOKEN_FILE')
-            or self.lab_adapter._explicit_token_file
-        )
+        adapter = self.lab_adapter
+        lab_url = adapter._resolved_url() or ''
+        has_token = bool(adapter._resolved_token())
         model_endpoint = (
             os.environ.get('FACTORY_REVIEW_OPENAI_BASE_URL')
             or os.environ.get('FACTORY_AGENT_OPENAI_BASE_URL')
@@ -566,7 +566,8 @@ class FactoryCockpitService:
         raw_url = str(payload.get('lab_url') or '').strip()
         token = str(payload.get('token') or '').strip()
         raw_model_url = str(payload.get('model_endpoint') or '').strip()
-        extra_secrets = (*self._secrets(), token) if token else self._secrets()
+        current = self.lab_adapter
+        extra_secrets = (*current.secrets(), *self.rsi_adapter.secrets(), token)
 
         lab_url, err = self._validate_http_url(raw_url, field='Lab URL')
         if err or not lab_url:
@@ -578,91 +579,10 @@ class FactoryCockpitService:
                 'error': err or 'Invalid Lab URL.',
             }, extra_secrets=extra_secrets)
 
-        parsed = urlsplit(lab_url)
-        host_port = f'{parsed.hostname}:{parsed.port}' if parsed.port else parsed.hostname
-        effective_token = token
-        if not effective_token and lab_url == (self.lab_adapter._resolved_url() or ''):
-            effective_token = str(self.lab_adapter._explicit_token or '').strip()
-
-        headers = {'Accept': 'application/json'}
-        if effective_token:
-            headers['Authorization'] = f'Bearer {effective_token}'
-
-        started = time.monotonic()
-        probe_paths = ('/v1/targets', '/v1/health', '/healthz', '/')
-        last_error: str | None = None
-        last_status_code: int | None = None
-        connected_payload: dict[str, Any] | None = None
-
-        for probe in probe_paths:
-            target_url = f'{lab_url}{probe}'
-            req = UrlRequest(target_url, headers=headers, method='GET')
-            try:
-                with urlopen(req, timeout=3.0) as resp:
-                    raw_body = resp.read(65536).decode('utf-8', errors='replace')
-                    parsed_body: Any = None
-                    try:
-                        parsed_body = json.loads(raw_body)
-                    except ValueError:
-                        parsed_body = None
-                    connected_payload = parsed_body if isinstance(parsed_body, dict) else {'status': 'ok'}
-                    last_status_code = getattr(resp, 'status', 200)
-                    break
-            except HTTPError as exc:
-                last_status_code = exc.code
-                if exc.code in {401, 403}:
-                    return public_cockpit_value({
-                        'ok': False,
-                        'reachable': True,
-                        'auth_ok': False,
-                        'status': 'auth_failed',
-                        'http_status': exc.code,
-                        'latency_ms': round((time.monotonic() - started) * 1000, 1),
-                        'error': (
-                            f'Authentication rejected by {host_port} (HTTP {exc.code}). '
-                            'Verify your Lab Bearer token and try again.'
-                        ),
-                    }, extra_secrets=extra_secrets)
-                if exc.code == 404:
-                    last_error = f'Endpoint {probe} returned HTTP 404'
-                    continue
-                last_error = f'Lab server at {host_port} returned HTTP {exc.code}.'
-                break
-            except (URLError, TimeoutError, OSError) as exc:
-                reason = getattr(exc, 'reason', exc)
-                reason_text = str(reason or type(exc).__name__).strip()
-                if 'timed out' in reason_text.lower():
-                    last_error = f'Connection to {host_port} timed out after 3s. Verify the host is online and Tailscale/VPN is connected.'
-                elif 'refused' in reason_text.lower():
-                    last_error = f'Connection refused by {host_port}. Verify Lab Manager / Mailbox is running on that port.'
-                else:
-                    last_error = f'Could not reach Lab at {host_port}. Check the host, port, and network connectivity.'
-                break
-
-        latency_ms = round((time.monotonic() - started) * 1000, 1)
-        if connected_payload is None:
-            return public_cockpit_value({
-                'ok': False,
-                'reachable': last_status_code is not None,
-                'auth_ok': False,
-                'status': 'unreachable',
-                'http_status': last_status_code,
-                'latency_ms': latency_ms,
-                'error': last_error or f'Could not reach Lab at {host_port}.',
-            }, extra_secrets=extra_secrets)
-
-        targets = connected_payload.get('targets') if isinstance(connected_payload.get('targets'), list) else []
-        hardware_labels: list[str] = []
-        for t in targets:
-            if isinstance(t, dict):
-                hw = str(t.get('hardware') or t.get('profile') or t.get('target_id') or '').strip()
-                if hw and hw not in hardware_labels:
-                    hardware_labels.append(hw)
-        summary = (
-            f"Connected · {', '.join(hardware_labels[:2])}"
-            if hardware_labels
-            else f'Connected · Lab healthy ({host_port})'
-        )
+        adapter = current.for_endpoint(lab_url, token)
+        result = adapter.test_queue_access()
+        if not result['ok']:
+            return public_cockpit_value(result, extra_secrets=extra_secrets)
 
         model_status: dict[str, Any] | None = None
         if raw_model_url:
@@ -682,17 +602,8 @@ class FactoryCockpitService:
                 except (URLError, TimeoutError, OSError):
                     model_status = {'ok': False, 'status': 'unreachable', 'error': f'Could not reach model endpoint at {urlsplit(m_url).netloc}.'}
 
-        return public_cockpit_value({
-            'ok': True,
-            'reachable': True,
-            'auth_ok': True,
-            'status': 'connected',
-            'summary': summary,
-            'targets_count': len(targets),
-            'hardware': hardware_labels,
-            'latency_ms': latency_ms,
-            'model_endpoint_status': model_status,
-        }, extra_secrets=extra_secrets)
+        result['model_endpoint_status'] = model_status
+        return public_cockpit_value(result, extra_secrets=extra_secrets)
 
     def save_remote_lab_config(self, payload: dict[str, Any]) -> dict[str, Any]:
         raw_url = str(payload.get('lab_url') or '').strip()
@@ -711,10 +622,9 @@ class FactoryCockpitService:
                 raise HTTPException(400, m_err or 'Invalid Model Endpoint URL.')
             model_url = validated_model
 
-        self.lab_adapter._explicit_url = lab_url
-        if token:
-            self.lab_adapter._explicit_token = token
-        os.environ['FACTORY_LAB_MANAGER_URL'] = lab_url
+        # Swap the Cockpit settings together. Repointing the process environment
+        # could send a worker's existing credentials to a different Manager.
+        self.aggregator.lab = self.lab_adapter.for_endpoint(lab_url, token)
         if model_url:
             os.environ['FACTORY_REVIEW_OPENAI_BASE_URL'] = model_url
 

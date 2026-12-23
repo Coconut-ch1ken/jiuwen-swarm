@@ -170,6 +170,29 @@ docker run -d --name factory \
 
 The factory reaches only the lab manager. See `docs/architecture/factory/DELIVERY.md` for the release, the transfer protocol and admission.
 
+## Live Lab queue on a read-only Cockpit
+
+The shared viewer ignores the Factory bearer token by default. A successful
+health check alone cannot confirm queue access. On a trusted network, an
+operator can show device status and queue counts to everyone who can reach
+the viewer by adding both flags to the existing read-only server command.
+
+```sh
+python -m deploy.factory.cockpit_tailnet_server --port 19212 \
+  --lab-url http://127.0.0.1:19220 \
+  --lab-queue-token-file /run/secrets/lab-manager-factory-token
+```
+
+This example uses a loopback Manager. Set the explicit URL to the trusted
+Manager with device scheduling enabled. The file holds a **full Manager
+Factory-role token**. Keep it outside the frontend directory, readable only
+by the viewer service account. Restart the viewer after rotating the token.
+The viewer sends it only for `GET /v1/queue`. It omits delivery receipts,
+GPU UUIDs and lease owners from that response. Stored requests can still
+appear. For protected request history or submissions use **Connect Lab** in
+the authenticated operator Cockpit. The viewer flag cannot be combined with
+`--allow-writes`.
+
 ## One machine (development)
 
 `compose.yaml` runs the factory and, with `--profile lab`, a local lab manager and command lab agent. Put the two token files under `deploy/factory/secrets/` (ignored by git) and set `LAB_COMMAND`:

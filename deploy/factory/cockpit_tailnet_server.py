@@ -39,7 +39,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from jiuwenswarm.factory.agent_runtime import read_api_key
 from jiuwenswarm.factory.cockpit_adapters import LabBridgeAdapter, RsiBridgeAdapter
 from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
-from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import attach_cockpit_routes
+from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import FactoryCockpitService, attach_cockpit_routes
 from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService
 from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import FactoryIntentService
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import FactoryPlannerService
@@ -150,6 +150,7 @@ def create_cockpit_app(
     studio_socket: Path | None = None,
     studio_url: str | None = None,
     lab_url: str | None = None,
+    lab_queue_token_file: Path | None = None,
     use_lab_credentials: bool = False,
     rsi_url: str | None = None,
     rsi_ops_dir: Path | None = None,
@@ -172,6 +173,23 @@ def create_cockpit_app(
     studio_prefix = posixpath.normpath('/' + studio.path.lstrip('/')).rstrip('/') if studio else ''
     if release_gate and (read_only or not os.environ.get('FACTORY_CONTINUOUS_RUN_ROOT')):
         raise ValueError('Release Cockpit needs --allow-writes and an explicit campaign root')
+
+    queue_token = None
+    if lab_queue_token_file is not None:
+        if not read_only or use_lab_credentials or remote_cockpit_proxy:
+            raise ValueError('Queue preview requires a read-only local Cockpit without full Lab credentials')
+        lab_url, error = FactoryCockpitService._validate_http_url(lab_url or '')
+        if error or not lab_url:
+            raise ValueError('Queue preview requires an explicit HTTP(S) --lab-url')
+        try:
+            token_path = lab_queue_token_file.expanduser().resolve()
+            if token_path.is_relative_to(resolved_dist) or not token_path.is_file():
+                raise ValueError('Use a Lab queue token file outside the public frontend directory')
+            queue_token = token_path.read_text(encoding='utf-8').strip()
+        except (OSError, UnicodeError):
+            raise ValueError('Cannot read the Lab queue token file') from None
+        if not queue_token or not all('!' <= c <= '~' for c in queue_token):
+            raise ValueError('Invalid Lab queue token file')
 
     operator_token = ''
     if not read_only and not session_operator and (
@@ -249,6 +267,7 @@ def create_cockpit_app(
         lab_adapter = LabBridgeAdapter(
             manager_url=lab_url if lab_url is not None else (os.environ.get('FACTORY_LAB_MANAGER_URL') or None),
             token='' if read_only and not use_lab_credentials else None,
+            queue_token=queue_token,
         )
         rsi_adapter = RsiBridgeAdapter(
             cockpit_url=rsi_url if rsi_url is not None else (os.environ.get('RSI_COCKPIT_URL') or 'http://127.0.0.1:19207'),
@@ -403,8 +422,12 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         '--lab-url',
-        default=os.environ.get('FACTORY_LAB_MANAGER_URL', 'http://127.0.0.1:19220'),
         help='Loop 2 Lab Manager base URL.',
+    )
+    parser.add_argument(
+        '--lab-queue-token-file', type=Path,
+        help='Show device status and queue counts on a read-only viewer using a Manager Factory token. '
+             'Requires an explicit --lab-url.',
     )
     parser.add_argument(
         '--rsi-url',
@@ -427,7 +450,12 @@ def _parse_args() -> argparse.Namespace:
         help='Disable the default read-only guard and allow POST/PUT/DELETE requests to /api/*.',
     )
     parser.add_argument('--release-gate', action='store_true', help='Scope this listener to Bluezone release campaigns.')
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.lab_queue_token_file is not None and (not args.lab_url or args.allow_writes):
+        parser.error('--lab-queue-token-file requires an explicit --lab-url and a read-only viewer')
+    if args.lab_url is None:
+        args.lab_url = os.environ.get('FACTORY_LAB_MANAGER_URL', 'http://127.0.0.1:19220')
+    return args
 
 
 def main() -> None:
@@ -445,6 +473,7 @@ def main() -> None:
         studio_socket=Path(args.studio_socket) if args.studio_socket else None,
         studio_url=args.studio_url or None,
         lab_url=args.lab_url or None,
+        lab_queue_token_file=args.lab_queue_token_file,
         rsi_url=args.rsi_url or None,
         rsi_ops_dir=Path(args.rsi_ops_dir) if args.rsi_ops_dir else None,
         extra_stores=extra_store_list,

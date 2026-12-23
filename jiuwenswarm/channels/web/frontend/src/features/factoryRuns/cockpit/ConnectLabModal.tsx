@@ -9,15 +9,21 @@ interface ConnectLabModalProps {
   onSaved: (summary: string) => void;
 }
 
-export function ConnectLabModal({
-  open,
-  currentLabStatus,
-  onClose,
-  onSaved,
-}: ConnectLabModalProps) {
+export function ConnectLabModal(props: ConnectLabModalProps) {
+  // Closing discards edited credentials and any pending test verdict.
+  return props.open ? <ConnectLabForm {...props} /> : null;
+}
+
+function normalizeLabUrl(url: string) {
+  return url.trim().replace(/\/+$/, '');
+}
+
+function ConnectLabForm({ currentLabStatus, onClose, onSaved }: ConnectLabModalProps) {
   const [labUrl, setLabUrl] = useState('');
   const [token, setToken] = useState('');
-  const [hasExistingToken, setHasExistingToken] = useState(false);
+  const [configuredTokenUrl, setConfiguredTokenUrl] = useState('');
+  const endpoint = normalizeLabUrl(labUrl);
+  const hasExistingToken = Boolean(configuredTokenUrl) && endpoint === configuredTokenUrl;
   const [modelEndpoint, setModelEndpoint] = useState('');
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -27,18 +33,13 @@ export function ConnectLabModal({
   const userEditedModelRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
     let cancelled = false;
-    userEditedUrlRef.current = false;
-    userEditedModelRef.current = false;
-    setTestResult(null);
-    setSaveError(null);
     void cockpitApi
       .getRemoteLabConfig()
       .then((cfg) => {
         if (cancelled) return;
         if (!userEditedUrlRef.current) setLabUrl(cfg.lab_url || '');
-        setHasExistingToken(Boolean(cfg.has_token));
+        setConfiguredTokenUrl(cfg.has_token ? normalizeLabUrl(cfg.lab_url || '') : '');
         if (!userEditedModelRef.current) setModelEndpoint(cfg.model_endpoint || '');
       })
       .catch(() => {
@@ -47,9 +48,7 @@ export function ConnectLabModal({
     return () => {
       cancelled = true;
     };
-  }, [open]);
-
-  if (!open) return null;
+  }, []);
 
   const handleTest = async () => {
     setTesting(true);
@@ -57,7 +56,7 @@ export function ConnectLabModal({
     setTestResult(null);
     try {
       const res = await cockpitApi.testRemoteLabConnection({
-        lab_url: labUrl.trim(),
+        lab_url: endpoint,
         ...(token.trim() ? { token: token.trim() } : {}),
         ...(modelEndpoint.trim() ? { model_endpoint: modelEndpoint.trim() } : {}),
       });
@@ -72,7 +71,7 @@ export function ConnectLabModal({
     setSaveError(null);
     try {
       const res = await cockpitApi.saveRemoteLabConfig({
-        lab_url: labUrl.trim(),
+        lab_url: endpoint,
         ...(token.trim() ? { token: token.trim() } : {}),
         ...(modelEndpoint.trim() ? { model_endpoint: modelEndpoint.trim() } : {}),
       });
@@ -81,8 +80,7 @@ export function ConnectLabModal({
         return;
       }
       setToken('');
-      setHasExistingToken(Boolean(res.config?.has_token));
-      onSaved(`Connected Lab settings saved (${res.config?.lab_url || labUrl.trim()})`);
+      onSaved(`Lab settings saved (${res.config?.lab_url || labUrl.trim()})`);
       onClose();
     } finally {
       setSaving(false);
@@ -130,8 +128,8 @@ export function ConnectLabModal({
             </h2>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span className={`ck-pill ${currentLabStatus === 'live' ? 'ck-pill-l2' : 'ck-pill-muted'}`}>
-              {currentLabStatus === 'live' ? '● Lab Live' : '○ Lab Standby'}
+            <span className="ck-pill ck-pill-muted" data-testid="factory-runs-configured-lab-health">
+              {currentLabStatus === 'live' ? 'Saved host reachable' : 'Saved host unavailable'}
             </span>
             <button
               type="button"
@@ -153,8 +151,12 @@ export function ConnectLabModal({
           </div>
         </div>
 
-        <p style={{ margin: 0, fontSize: 12, color: '#475569', lineHeight: 1.5 }}>
-          Point your Cockpit at a remote GPU Lab Manager or Mailbox (<code className="ck-mono">http://&lt;gpu-host&gt;:19225</code> or <code className="ck-mono">:19220</code>) and run a live health check before launching waves.
+        <p
+          style={{ margin: 0, fontSize: 12, color: 'var(--ck-muted)', lineHeight: 1.5 }}
+          data-testid="factory-runs-connect-lab-guidance"
+        >
+          Test queue access on a Lab Manager or mailbox. A token entered here is kept in memory for this Cockpit server
+          session.
         </p>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -163,8 +165,11 @@ export function ConnectLabModal({
             <input
               type="url"
               value={labUrl}
+              disabled={testing || saving}
               onChange={(e) => {
                 userEditedUrlRef.current = true;
+                setTestResult(null);
+                if (normalizeLabUrl(e.target.value) !== endpoint) setToken('');
                 setLabUrl(e.target.value);
               }}
               placeholder="http://100.95.174.50:19225"
@@ -182,14 +187,18 @@ export function ConnectLabModal({
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, fontWeight: 700, color: '#0f172a' }}>
             <span>
-              Lab Bearer Token (optional){' '}
+              Factory Bearer Token{' '}
               {hasExistingToken && <span style={{ fontWeight: 500, color: '#059669' }}>· token configured</span>}
             </span>
             <input
               type="password"
               value={token}
-              onChange={(e) => setToken(e.target.value)}
-              placeholder={hasExistingToken ? 'Leave blank to keep existing token' : 'Paste optional Bearer token'}
+              disabled={testing || saving}
+              onChange={(e) => {
+                setTestResult(null);
+                setToken(e.target.value);
+              }}
+              placeholder={hasExistingToken ? 'Leave blank to keep existing token' : 'Enter the Factory token for this Lab'}
               data-testid="connect-lab-token-input"
               className="ck-mono"
               autoComplete="off"
@@ -208,8 +217,10 @@ export function ConnectLabModal({
             <input
               type="url"
               value={modelEndpoint}
+              disabled={testing || saving}
               onChange={(e) => {
                 userEditedModelRef.current = true;
+                setTestResult(null);
                 setModelEndpoint(e.target.value);
               }}
               placeholder="http://127.0.0.1:18768/v1"
@@ -311,7 +322,7 @@ export function ConnectLabModal({
               onClick={() => void handleSave()}
               data-testid="connect-lab-save-btn"
             >
-              <span>{saving ? 'Saving…' : 'Save & Connect'}</span>
+              <span>{saving ? 'Saving…' : 'Save settings'}</span>
             </button>
           </div>
         </div>

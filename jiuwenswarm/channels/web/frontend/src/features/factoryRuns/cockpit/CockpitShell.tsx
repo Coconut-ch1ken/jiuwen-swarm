@@ -29,7 +29,7 @@ import {
   E2E_STEPS,
   ROOFLINE_STRATUM_META,
   buildCockpitArtifact,
-  capabilityBadgeMeta,
+  labQueueBadge,
   deriveCompletedStep,
   describeStepDetail,
   findMatchingLineage,
@@ -353,9 +353,10 @@ export function CockpitShell({
   const rsiConnection = rsiConnectionLabel(rsi?.status, { loading, error, paused });
   const pendingApprovals = rsiConnection === 'Synced' ? (snapshot?.kpi.rsi.pending_approvals ?? 0) : 0;
 
+  const labBadge = labQueueBadge(snapshot, Boolean(error) || paused);
   const allLive =
     snapshot?.kpi.factory.status === 'live' &&
-    snapshot?.kpi.lab.status === 'live' &&
+    labBadge.isLive &&
     rsiConnection === 'Synced';
 
   const trackBBadge = useMemo(
@@ -402,7 +403,6 @@ export function CockpitShell({
   ];
 
   const stepLoopColor = activeStepObj.loop === 0 ? '#2563eb' : activeStepObj.loop === 1 ? '#059669' : '#7c3aed';
-  const labBadge = capabilityBadgeMeta(snapshot?.kpi.lab.status ?? 'degraded_offline');
 
   return (
     <div className="sf-cockpit" data-testid="unified-cockpit-shell" data-appearance="light">
@@ -1051,6 +1051,7 @@ export function CockpitShell({
                     <div className="ck-overview-split">
                       <ThreeLoopFlywheelCanvas
                         snapshot={snapshot}
+                        labLive={labBadge.isLive}
                         selectedPoint={selectedPoint}
                         selectedLineage={selectedLineage}
                         activeStep={activeStep}
@@ -1120,6 +1121,7 @@ export function CockpitShell({
                 {tab === 'lab' && (
                   <LabWorkbenchPanel
                     snapshot={snapshot}
+                    snapshotStale={Boolean(error) || paused}
                     subTab={labSub}
                     selectedRequestId={selectedLabRequestId ?? selectedPoint?.lab_request_id ?? null}
                     onSelectRequest={(reqId) => setSelectedLabRequestId(reqId)}

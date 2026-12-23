@@ -22,9 +22,11 @@ def managed_wave(monkeypatch, wave_java, paired_wave):
     delivery = rows[0]
     revision = delivery['source']['base_commit']
     request, output = directory / 'wave-request.json', directory / 'wave-result.json'
+    # The paired Lab fixture models delivery and measurement without a profiler.
     executor.write_json(request, dict(campaign_id=handoff['continuous_campaign_id'], wave_id=directory.name,
                                       iteration=1, target_profile=executor.BLUEZONE, prompt='Improve decode',
-                                      dimension_shape='4x2x2', deliveries_per_run=16))
+                                      dimension_shape='4x2x2', deliveries_per_run=16,
+                                      profiling={'profile_tier': 'off'}))
     monkeypatch.setattr(sys, 'argv', ['worker', str(request), str(output)])
     monkeypatch.setattr(executor.tla_check, 'MAX_PARALLEL', 4)
     monkeypatch.setenv('FACTORY_ACTOR_MODEL', executor.ACTOR_MODEL)

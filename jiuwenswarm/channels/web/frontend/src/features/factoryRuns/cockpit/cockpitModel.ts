@@ -2019,14 +2019,27 @@ export interface LabArmComparisonRow {
   verdictTone: 'pass' | 'fail' | 'warn' | 'muted';
 }
 
+export function labQueueBadge(snapshot: CockpitSnapshot | null, stale = false) {
+  if (stale && snapshot) return { label: 'Last snapshot', pillClass: 'ck-pill-muted', isLive: false };
+  const lab = snapshot?.loops.lab;
+  const badge = capabilityBadgeMeta(lab?.status ?? 'degraded_offline');
+  if (!badge.isLive) return badge;
+  if (labQueueSummary(snapshot).available) return { ...badge, label: 'Queue live' };
+  const label = lab?.gateway_capabilities?.health ? 'Health reachable' : 'Lab data available';
+  return { label, pillClass: 'ck-pill-amber', isLive: false };
+}
+
 export function labQueueSummary(snapshot: CockpitSnapshot | null) {
   const queue = snapshot?.loops.lab.queue;
   const depth = snapshot?.kpi.lab.queue_depth;
   // Older Managers can return HTTP 200 with receipts only. The KPI then counts
   // unresolved requests, including stored ones. Only the scheduler supplies both fields.
   const available =
+    snapshot?.loops.lab.gateway_capabilities?.queue !== false &&
     Array.isArray(queue?.devices) &&
     queue.shared_pending != null &&
+    Number.isSafeInteger(queue.shared_pending) &&
+    queue.shared_pending >= 0 &&
     depth != null &&
     Number.isSafeInteger(depth) &&
     depth >= 0;
