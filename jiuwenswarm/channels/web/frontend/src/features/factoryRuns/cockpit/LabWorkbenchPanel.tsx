@@ -2,11 +2,11 @@ import { useMemo, useState } from 'react';
 import { Download, Eye, FileText } from 'lucide-react';
 import { type CockpitSnapshot, type LabDevice, type LabRequestSummary, type LiveBenchmarkPoint } from './cockpitApi';
 import {
-  capabilityBadgeMeta,
   extractArmComparisonRows,
   filterLabRequests,
   formatHumanLabRequestLabel,
   isLabRequestBlocked,
+  labQueueBadge,
   labQueueSummary,
   shortSha,
   type CockpitArtifactKind,
@@ -166,7 +166,7 @@ export function LabWorkbenchPanel({
     [activePoint, activeRequest],
   );
 
-  const labBadge = capabilityBadgeMeta(labLoop?.status ?? 'degraded_offline');
+  const labBadge = labQueueBadge(snapshot, snapshotStale);
   const queue = labQueueSummary(snapshot);
   const activeRequests = filterLabRequests(requests, 'active', pointsByReqId);
   const gwCaps = labLoop?.gateway_capabilities;
@@ -185,8 +185,6 @@ export function LabWorkbenchPanel({
   const totalDiags = requests.reduce((sum, r) => sum + (r.diagnosis_count ?? 0), 0);
   const latestDiagReq = requests.find((r) => (r.diagnosis_count ?? 0) > 0) ?? null;
 
-  const liveLabel = queue.available ? 'Queue live' : gwCaps?.health ? 'Health reachable' : 'Lab data available';
-  const managerLabel = labLoop?.status === 'live' ? liveLabel : labBadge.label;
   const targets = labLoop?.targets ?? [];
   const leases = devices?.filter((device) => device.lease_owner === activeRequest?.request_id);
   const lease = leases?.find((device) => device.target_id === activeRequest?.target_id)
@@ -239,7 +237,7 @@ export function LabWorkbenchPanel({
           </span>
         )}
         <span className={`ck-pill ${labBadge.pillClass}`}>
-          {labLoop?.source ?? 'offline'} · {snapshotStale ? 'Last snapshot' : labBadge.label}
+          {labLoop?.source ?? 'offline'} · {labBadge.label}
         </span>
         <span className="ck-pill ck-pill-muted ck-mono" data-testid="factory-runs-lab-device-count">
           {queue.available
@@ -270,8 +268,8 @@ export function LabWorkbenchPanel({
       <div>
         <div className="ck-card-title">
           <span>Tier 2 · Lab Manager (Gateway, Queue, Index &amp; Custody)</span>
-          <span className={`ck-pill ${snapshotStale ? 'ck-pill-muted' : labBadge.pillClass}`} data-testid="factory-runs-lab-manager-status">
-            {snapshotStale ? 'Last snapshot' : managerLabel}
+          <span className={`ck-pill ${labBadge.pillClass}`} data-testid="factory-runs-lab-manager-status">
+            {labBadge.label}
           </span>
         </div>
 

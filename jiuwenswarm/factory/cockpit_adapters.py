@@ -2553,6 +2553,7 @@ class LabBridgeAdapter:
         *,
         manager_url: str | None = None,
         token: str | None = None,
+        queue_token: str | None = None,
         token_file: str | Path | None = None,
         rsi_token: str | None = None,
         rsi_token_file: str | Path | None = None,
@@ -2561,9 +2562,12 @@ class LabBridgeAdapter:
         timeout: float = 4.0,
     ):
         self._explicit_url = manager_url
-        self._explicit_token = token
+        if queue_token and not (manager_url or '').strip().rstrip('/'):
+            raise ValueError('Queue preview requires an explicit Manager URL')
+        self._queue_token = queue_token
+        self._explicit_token = '' if queue_token else token
         self._explicit_token_file = Path(token_file).expanduser() if token_file else None
-        self._explicit_rsi_token = rsi_token
+        self._explicit_rsi_token = '' if queue_token else rsi_token
         self._explicit_rsi_token_file = Path(rsi_token_file).expanduser() if rsi_token_file else None
         self._explicit_mailbox_dir = Path(mailbox_dir).expanduser() if mailbox_dir else None
         self._custody_root = Path(custody_export_root).expanduser().resolve() if custody_export_root else None
@@ -2589,6 +2593,7 @@ class LabBridgeAdapter:
             # Empty overrides disable inherited file and environment credentials.
             adapter._explicit_token = ''
             adapter._explicit_rsi_token = ''
+            adapter._queue_token = None
         adapter._explicit_url = url
         if token:
             adapter._explicit_token = token
@@ -2629,7 +2634,7 @@ class LabBridgeAdapter:
         return (home_path() / 'cockpit-custody').resolve()
 
     def secrets(self) -> tuple[str, ...]:
-        out = [tok for tok in (self._resolved_token(), self._resolved_rsi_token()) if tok]
+        out = [tok for tok in (self._resolved_token(), self._resolved_rsi_token(), self._queue_token) if tok]
         return tuple(out)
 
     def _remote_headers(self) -> dict[str, str]:
@@ -2892,9 +2897,9 @@ class LabBridgeAdapter:
         """Use the same criteria for Test Connection and live reads. Never echo an HTTP error body."""
         queue: dict[str, Any] = {'deliveries': [], 'unavailable_targets': []}
         if status == 401:
-            reason = 'Lab authentication failed (HTTP 401). Check the Factory token in Connect Lab.'
+            reason = 'Lab authentication failed (HTTP 401). Check the Factory token in Connect Lab on the operator Cockpit.'
         elif status == 403:
-            reason = 'Queue access denied (HTTP 403). Use a Factory token in Connect Lab.'
+            reason = 'Queue access denied (HTTP 403). Use a Factory token in Connect Lab on the operator Cockpit.'
         elif status == 404:
             reason = 'Queue endpoint missing (HTTP 404). Check the Lab Manager URL in Connect Lab.'
         elif status != 200:
@@ -2931,6 +2936,9 @@ class LabBridgeAdapter:
             return 0, {}
         if path == '/v1/queue':
             limit = 4 << 20
+            if self._queue_token and url == self._resolved_url():
+                # The other probes run concurrently with the same headers.
+                headers = {'Authorization': f'Bearer {self._queue_token}'}
         try:
             return _http_json(url, 'GET', path, headers=headers, timeout=self.timeout, max_bytes=limit)
         except (http.client.HTTPException, OSError, ValueError):
@@ -3010,6 +3018,16 @@ class LabBridgeAdapter:
             'retries': False,
         }
         gw_caps['queue'], queue_info, assignments = self._queue_view(qs, qbody)
+        if self._queue_token:
+            # Never use protected receipts or assignments to enrich public requests.
+            assignments = {}
+            queue_info.update(deliveries=[], unavailable_targets=[])
+            if 'devices' not in queue_info:
+                gw_caps['queue'] = False
+                if qs in (401, 403):
+                    queue_info['unavailable_reason'] = (
+                        f'Queue access denied (HTTP {qs}). Ask the operator to check the Lab queue token file.'
+                    )
         targets_body: dict[str, Any] | None = None
         measured_rows: list[dict[str, Any]] = []
         runs_by_req: dict[str, dict[str, Any]] = {}
@@ -3351,6 +3369,10 @@ class LabBridgeAdapter:
             online_devices = len({
                 row['gpu_uuid'] or row['target_id'] for row in devices if row['state'] in ('idle', 'busy')
             })
+            if self._queue_token:
+                # Deduplicate hardware and leases before discarding their identifiers.
+                for row in devices:
+                    row.update(gpu_uuid=None, lease_owner=None)
 
         return {
             'status': status,

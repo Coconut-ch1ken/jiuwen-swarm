@@ -1,12 +1,13 @@
 """Exercise the optional Lab Manager device queue through the offline Cockpit."""
 import os
+import sys
 from socket import socket
 
 from fastapi.testclient import TestClient
 import pytest
 
 import test_cockpit_ux_e2e as ux
-from deploy.factory.cockpit_tailnet_server import create_cockpit_app
+from deploy.factory.cockpit_tailnet_server import _parse_args, create_cockpit_app
 from jiuwenswarm.factory import cockpit_adapters
 from jiuwenswarm.factory.lab_mailbox import now
 from test_cockpit_ux_e2e import browser  # noqa: F401
@@ -70,6 +71,110 @@ def test_endpoint_credentials_follow_normalized_lab_url(monkeypatch):
         assert same.for_endpoint(other, '').secrets() == ()
         assert same.for_endpoint(other, 'new-token').secrets() == ('new-token',)
     assert configured.secrets() == ('factory-token', 'rsi-token')
+
+    preview = cockpit_adapters.LabBridgeAdapter(manager_url=url, queue_token='viewer-key')
+    assert preview.for_endpoint(url + '/', '').secrets() == ('viewer-key',)
+    assert preview.for_endpoint(url + '/different', '').secrets() == ()
+    assert preview._remote_headers() == {}
+
+
+def test_read_only_queue_uses_only_explicit_manager_credentials(cluster, monkeypatch):
+    manager, api, workers = cluster
+    send(api, 1, target_affinity='pc-b')
+    send(api, 2)
+    monkeypatch.setenv('FACTORY_LAB_TOKEN_FILE', str(manager.factory_token_file))
+    monkeypatch.setenv('FACTORY_LAB_MANAGER_URL', api.url)
+    path = '/api/factory/cockpit/lab/requests'
+    settings = dict(dist_dir=ux.DIST, lab_url=api.url, rsi_url='', read_only=True)
+    with TestClient(create_cockpit_app(**settings)) as client:
+        lab = client.get(path).json()
+        assert lab['gateway_capabilities']['health']
+        assert not lab['gateway_capabilities']['queue']
+
+    # A preview may publish device counts, without authorizing history, downloads, or writes.
+    reads = []
+    http = cockpit_adapters._http_json
+
+    def trace(url, method, route, **kwargs):
+        if (kwargs.get('headers') or {}).get('Authorization'):
+            reads.append((url, method, route))
+        return http(url, method, route, **kwargs)
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', trace)
+    app = create_cockpit_app(**settings, lab_queue_token_file=manager.factory_token_file)
+    with TestClient(app) as client:
+        lab = client.get(path).json()
+        assert lab['gateway_capabilities']['queue'] and not lab['gateway_capabilities']['requests']
+        assert lab['summary']['queue_depth'] == 2 and lab['queue']['shared_pending'] == 1
+        assert len(lab['queue']['devices']) == 4
+        assert lab['queue']['deliveries'] == []
+        assert all(not d['lease_owner'] and not d['gpu_uuid'] for d in lab['queue']['devices'])
+        assert rid(1) not in str(lab['queue']) and rid(2) not in str(lab['queue'])
+        config = '/api/factory/cockpit/remote-lab/config'
+        assert not client.get(config).json()['has_token']
+        assert client.post(config, json={'lab_url': 'http://other.test'}).status_code == 403
+        assert client.post('/api/factory/cockpit/continuous-runs', json={}).status_code == 403
+        client.get(path + '/' + rid(1))
+        assert reads == [(api.url, 'GET', '/v1/queue')]
+
+        heart(workers['pc-b'], 0)  # Two targets now name the same GPU.
+        manager.dispatcher.tick()
+        lab = client.get(path).json()
+        assert lab['summary']['running_count'] == 1
+        assert lab['summary']['online_devices'] == 3
+        assert not lab['queue']['deliveries']
+        assert rid(1) not in str(lab['queue']) and rid(2) not in str(lab['queue'])
+        assert 'GPU-12345678' not in str(lab['queue'])
+        assert reads == [(api.url, 'GET', '/v1/queue')] * 2
+
+
+@pytest.mark.parametrize('status, reason', [(403, 'token file'), (200, 'delivery receipts')])
+def test_queue_preview_withholds_protected_history(monkeypatch, status, reason):
+    def remote(url, method, path, **kwargs):
+        if path == '/v1/queue':
+            return status, {'deliveries': [{'request_id': 'private'}], 'unavailable_targets': ['private']}
+        return 401, {}
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', remote)
+    viewer = cockpit_adapters.LabBridgeAdapter(manager_url='http://lab.test', queue_token='viewer-key')
+    lab = viewer.collect()
+    assert not lab['gateway_capabilities']['queue']
+    assert 'private' not in str(lab)
+    assert reason in lab['queue']['unavailable_reason']
+
+
+def test_queue_preview_cli_requires_operator_selected_url(tmp_path, monkeypatch):
+    monkeypatch.setenv('FACTORY_LAB_MANAGER_URL', 'http://inherited.test')
+    monkeypatch.setattr(sys, 'argv', ['viewer'])
+    assert _parse_args().lab_url == 'http://inherited.test'
+    key = tmp_path / 'queue.key'
+    args = ['viewer', '--lab-queue-token-file', str(key)]
+    monkeypatch.setattr(sys, 'argv', args)
+    with pytest.raises(SystemExit, match='2'):
+        _parse_args()
+    args.extend(['--lab-url', 'http://manager.test'])
+    assert _parse_args().lab_queue_token_file == key
+    assert _parse_args().lab_url == 'http://manager.test'
+    args.append('--allow-writes')
+    with pytest.raises(SystemExit, match='2'):
+        _parse_args()
+
+
+def test_queue_preview_requires_an_explicit_read_only_destination(tmp_path, monkeypatch):
+    key = tmp_path / 'queue.key'
+    key.write_text('sample-token')
+    monkeypatch.setenv('FACTORY_LAB_MANAGER_URL', 'http://inherited.test')
+    for settings in ({}, {'lab_url': ''}, {'lab_url': 'file:///tmp'}, {'lab_url': 'https://host?query'},
+                     {'lab_url': 'http://host', 'read_only': False},
+                     {'lab_url': 'http://host', 'use_lab_credentials': True},
+                     {'lab_url': 'http://host', 'remote_cockpit_proxy': True},
+                     {'lab_url': 'http://host', 'dist_dir': tmp_path}):
+        with pytest.raises(ValueError):
+            create_cockpit_app(**settings, lab_queue_token_file=key)
+    for value in ('  ', 'invalid\nkey'):
+        key.write_text(value)
+        with pytest.raises(ValueError):
+            create_cockpit_app(lab_url='http://host', lab_queue_token_file=key)
 
 
 def test_connect_lab_requires_protected_manager_access(cluster, tmp_path, monkeypatch):
@@ -332,6 +437,37 @@ def test_bad_or_legacy_device_data_preserves_delivery_history(gateway, legacy):
 
 
 @pytest.mark.skipif(not (ux.DIST / 'index.html').is_file(), reason='Build the Cockpit SPA first')
+def test_queue_preview_in_browser(browser, cluster, tmp_path):
+    from playwright.sync_api import expect
+
+    manager, api, _ = cluster
+    send(api, 1, target_affinity='pc-b')
+    manager.dispatcher.tick()
+    manager.factory_token_file = tmp_path / 'viewer.token'
+    manager.factory_token_file.write_text('queue-browser-test-credential')
+    app = create_cockpit_app(dist_dir=ux.DIST, lab_url=api.url, rsi_url='',
+                             lab_queue_token_file=manager.factory_token_file)
+    with TestClient(app, base_url=ux.OFFLINE_ORIGIN) as client:
+        response = client.get('/api/factory/cockpit/snapshot')
+        assert 'queue-browser-test-credential' not in response.text
+        assert rid(1) not in str(response.json()['loops']['lab']['queue'])
+        page = browser.new_page(viewport={'width': 1280, 'height': 800}, service_workers='block')
+        try:
+            page.route('**/*', ux.OfflineCockpit(client).route)
+            page.route_web_socket('**/*', lambda socket: socket.close())
+            page.goto(ux.OFFLINE_ORIGIN + '/optimize')
+            page.get_by_test_id('cockpit-nav-lab').click()
+            expect(page.get_by_test_id('factory-runs-lab-manager-status')).to_have_text('Queue live')
+            device = page.get_by_test_id('factory-runs-lab-device-pc-b')
+            expect(device).to_be_visible()
+            expect(device).not_to_contain_text(rid(1))
+            expect(page.get_by_test_id('factory-runs-lab-history-unavailable')).to_be_visible()
+            expect(page.get_by_test_id('factory-runs-lab-queue-unavailable')).to_have_count(0)
+        finally:
+            page.close()
+
+
+@pytest.mark.skipif(not (ux.DIST / 'index.html').is_file(), reason='Build the Cockpit SPA first')
 def test_connect_lab_recovers_live_queue_in_browser(browser, cluster, tmp_path):
     from playwright.sync_api import expect
 
@@ -365,6 +501,7 @@ def test_connect_lab_recovers_live_queue_in_browser(browser, cluster, tmp_path):
             page.goto(ux.OFFLINE_ORIGIN + '/software-factory/cockpit?loop=lab')
             notice = page.get_by_test_id('factory-runs-lab-queue-unavailable')
             expect(notice).to_contain_text('HTTP 401')
+            expect(page.get_by_text('Lab Status: Health reachable', exact=True)).to_be_visible()
             page.get_by_test_id('cockpit-connect-lab-btn').click()
             expect(page.get_by_test_id('connect-lab-url-input')).to_have_value(api.url)
             for token, message in [('rsi', 'HTTP 403'), (credential, 'Connected')]:
@@ -373,6 +510,7 @@ def test_connect_lab_recovers_live_queue_in_browser(browser, cluster, tmp_path):
                 expect(page.get_by_test_id('connect-lab-status-banner')).to_contain_text(message)
             page.get_by_test_id('connect-lab-save-btn').click()
             expect(page.get_by_test_id('factory-runs-lab-device-pc-b')).to_contain_text(rid(1))
+            expect(page.get_by_text('Lab Status: Queue live', exact=True)).to_be_visible()
             expect(notice).to_have_count(0)
         finally:
             page.close()
@@ -454,6 +592,7 @@ def test_overview_distinguishes_device_queue_from_stored_requests(browser, gatew
         index_notice = page.get_by_test_id('factory-runs-lab-history-unavailable')
         expect(index_notice).to_contain_text('history may be incomplete')
         expect(page.get_by_test_id('factory-runs-lab-manager-status')).to_have_text('Last snapshot')
+        expect(page.get_by_text('Lab Status: Last snapshot', exact=True)).to_be_visible()
         request_response = (200, {'requests': []})
         page.get_by_test_id('cockpit-refresh-btn').click()
         expect(index_notice).to_have_count(0)

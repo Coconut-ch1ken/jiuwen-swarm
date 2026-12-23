@@ -51,3 +51,26 @@ for this follow-up is `0525fc6828d36394f410fdfd748c666f4993832e68ebb2ae9de741953
   returned 50 records with health available and both queue and request
   capabilities unavailable. Port 19210 required operator authentication.
   No deployment or live GPU submission was made.
+
+## 2026-12-23 · M2 rebase and read-only queue
+
+Replayed both commits from `72eb825ba` on M2 `904ea1d4a`. The resulting
+tree matched the clean integration preview. Verification used Linux arm64,
+Python 3.12.3, Node 22.24.0 and the production SPA. The SHA-256 of
+`git diff --binary 904ea1d4a HEAD -- deploy jiuwenswarm tests` is
+`fdd4035a70fefc9cb2e20a56dc6d953090d8854dacde61e7620d6d341acb1bd9`.
+
+- V5 passed. The standalone HTTP viewer showed four devices and one running
+  lease from a loopback Manager. Only the queue GET received authorization.
+  The protected request index stayed unavailable and configuration writes
+  returned HTTP 403. Two targets sharing a GPU counted once. Chromium
+  followed Optimize → Lab and showed live devices with incomplete history.
+- The paired delivery fixture now asks for profiling to be off because its
+  simulated Lab has no profiler. All nine delivery tests passed, including
+  publication of the winner. Production profiling defaults are unchanged.
+- The 15 suites in the plan passed all 419 checks. The separate Factory
+  CI selection passed 574 tests. All four deterministic
+  replays, 30 frontend checks, TypeScript and Vite passed.
+- V4 is still open. The paid live test remained disabled. The HTTP checks
+  used simulated device heartbeats. The Bluezone viewer requires operator
+  configuration and a restart before the new queue view can be verified there.
