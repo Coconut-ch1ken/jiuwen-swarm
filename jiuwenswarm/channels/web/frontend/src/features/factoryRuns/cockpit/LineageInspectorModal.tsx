@@ -1,4 +1,5 @@
 import type { CockpitLineage } from './cockpitApi';
+import { safeIsoTimestamp } from './CockpitErrorBoundary';
 import { shortSha, type CockpitLoopTab } from './cockpitModel';
 
 interface LineageInspectorModalProps {
@@ -48,7 +49,7 @@ export function LineageInspectorModal({
             </h2>
             {query.trim() && (
               <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
-                Matched query: <code className="ck-mono">{query.trim()}</code> · {lineage.anchors.length} cryptographic anchors indexed
+                Matched query: <code className="ck-mono">{query.trim()}</code> · {lineage.anchors?.length ?? 0} cryptographic anchors indexed
               </div>
             )}
           </div>
@@ -140,7 +141,7 @@ export function LineageInspectorModal({
             <div className="ck-kv-row">
               <span>Diagnosis</span>
               <span className="ck-mono" style={{ fontSize: 11 }}>
-                {String(primaryDiag?.diagnosis_key ?? primaryDiag?.key ?? (lineage.diagnoses.length > 0 ? 'linked' : 'none'))}
+                {String(primaryDiag?.diagnosis_key ?? primaryDiag?.key ?? ((lineage.diagnoses?.length ?? 0) > 0 ? 'linked' : 'none'))}
               </span>
             </div>
             <div className="ck-kv-row">
@@ -167,38 +168,40 @@ export function LineageInspectorModal({
 
         {/* Chronological Cross-Loop Event Timeline */}
         <div style={{ fontSize: 11.5, fontWeight: 750, color: '#0f172a', marginBottom: 6 }}>
-          Chronological Cross-Loop Audit Timeline ({lineage.timeline.length} events)
+          Chronological Cross-Loop Audit Timeline ({lineage.timeline?.length ?? 0} events)
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 240, overflowY: 'auto' }}>
-          {lineage.timeline.length === 0 ? (
+          {(lineage.timeline?.length ?? 0) === 0 ? (
             <div style={{ fontSize: 11.5, color: '#64748b', padding: 10 }}>
               No timestamped events recorded on this lineage chain yet.
             </div>
           ) : (
-            lineage.timeline.map((ev, idx) => {
+            (lineage.timeline ?? []).map((ev, idx) => {
+              const loopName = String(ev?.loop ?? 'event');
               const badgeStyle =
-                ev.loop === 'factory'
+                loopName === 'factory'
                   ? { background: '#eff6ff', color: '#1d4ed8' }
-                  : ev.loop === 'lab'
+                  : loopName === 'lab'
                     ? { background: '#ecfdf5', color: '#047857' }
                     : { background: '#f5f3ff', color: '#6d28d9' };
+              const tsIso = ev?.timestamp ? safeIsoTimestamp(ev.timestamp, '') : '';
               return (
-                <div key={`${ev.loop}-${ev.stage}-${idx}`} className="ck-timeline-item">
+                <div key={`${loopName}-${ev?.stage ?? 'stage'}-${idx}`} className="ck-timeline-item">
                   <span className="ck-lin-badge" style={badgeStyle}>
-                    {ev.loop.toUpperCase()}
+                    {loopName.toUpperCase()}
                   </span>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontWeight: 700, color: '#0f172a' }}>
-                      {ev.event}{' '}
-                      {ev.ref_id && (
+                      {ev?.event ?? 'event'}{' '}
+                      {ev?.ref_id && (
                         <span className="ck-mono" style={{ fontWeight: 500, color: '#475569', fontSize: 10.5 }}>
                           · {shortSha(ev.ref_id, 22)}
                         </span>
                       )}
                     </div>
                     <div className="ck-mono" style={{ fontSize: 10, color: '#64748b' }}>
-                      stage: {ev.stage}
-                      {ev.timestamp ? ` · ${new Date(ev.timestamp * 1000).toISOString()}` : ''}
+                      stage: {ev?.stage ?? '—'}
+                      {tsIso ? ` · ${tsIso}` : ''}
                     </div>
                   </div>
                 </div>

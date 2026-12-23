@@ -2374,6 +2374,13 @@ class FactoryLoopAdapter:
                 payload = dict(raw)
                 payload.setdefault('wave_id', wave_id)
                 payload['source'] = 'cdr_report'
+                if 'dimension_shape' in payload:
+                    from . import engineering_report
+                    formatted_shape = engineering_report._shape(payload.get('dimension_shape'))
+                    if formatted_shape != '—':
+                        payload['dimension_shape'] = formatted_shape
+                    elif not isinstance(payload.get('dimension_shape'), str):
+                        payload['dimension_shape'] = 'C × D × R'
                 if heatmap_path.is_file():
                     hm = _read_json_file(heatmap_path)
                     if isinstance(hm, dict):
@@ -2479,6 +2486,11 @@ class FactoryLoopAdapter:
                     'measured' if isinstance(actual, (int, float)) else 'unmeasured'),
             })
         raw_total = max(len(candidates), len(c_opts) * len(d_opts) * len(r_opts))
+        from . import engineering_report
+        raw_wave_shape = wave_obj.get('dimension_shape')
+        fallback_shape = engineering_report._shape(raw_wave_shape) if raw_wave_shape else '—'
+        if fallback_shape == '—':
+            fallback_shape = f'{len(c_opts)} × {len(d_opts)} × {len(r_opts)}'
         return {
             'schema': 'cdr_filter_report.v1',
             'source': 'wave_fallback',
@@ -2486,7 +2498,7 @@ class FactoryLoopAdapter:
             'target_profile': wave_obj.get('hardware') or wave_obj.get('target_profile') or 'unknown',
             'status': 'historical',
             'deliveries_budget': len(candidates),
-            'dimension_shape': wave_obj.get('dimension_shape') or f'{len(c_opts)} × {len(d_opts)} × {len(r_opts)}',
+            'dimension_shape': fallback_shape,
             'disjoint_globs_verified': None,
             'slots': [
                 {'dimension': 'compute', 'slot_id': 'C_compute', 'option_count': len(c_opts), 'options': c_opts},

@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
 import { WaveBenchmarkSummary } from './WaveBenchmarkSummary';
 import { cockpitApi, type CdrWaveSummary, type CdrWavesPayload } from './cockpitApi';
-import { candidateDecodeLabel, clientTtftValue, formatHumanWaveLabel, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
+import { candidateDecodeLabel, clientTtftValue, formatDimensionShape, formatHumanWaveLabel, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
+import { safeRenderText } from './CockpitErrorBoundary';
 
 const screenLabels: Record<string, string> = {
   duplicate_runtime: 'Duplicate configuration',
@@ -48,16 +49,23 @@ export function CdrWaveCarryoverPanel({
 
   const progPoints = progression.map((step) => ({
     waveId: step.wave_id,
-    label: step.label,
-    shape: step.dimension_shape,
-    speedupX: step.stock_comparison ? step.best_speedup_x : null,
+    label: typeof step.label === 'string' ? step.label : safeRenderText(step.wave_id, 'Wave'),
+    shape: formatDimensionShape(step.dimension_shape) ?? '—',
+    speedupX:
+      step.stock_comparison && typeof step.best_speedup_x === 'number' && Number.isFinite(step.best_speedup_x)
+        ? step.best_speedup_x
+        : null,
     stock: step.stock_comparison,
-    decodeTokS: step.best_decode_tok_s,
-    quant: step.best_quant,
+    decodeTokS: typeof step.best_decode_tok_s === 'number' && Number.isFinite(step.best_decode_tok_s) ? step.best_decode_tok_s : null,
+    quant: step.best_quant ?? '—',
   }));
   const activeCandidates = activeWave ? candidatesByWave.get(activeWave.wave_id) ?? [] : [];
-  const maxSpeedupX = Math.max(1.75, ...progPoints.map((point) => point.speedupX ?? 0),
-    ...activeCandidates.map((row) => row.stock_comparison ? row.ci95?.[1] ?? row.speedup_x ?? 0 : 0));
+  const finiteOrZero = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const maxSpeedupX = Math.max(
+    1.75,
+    ...progPoints.map((point) => finiteOrZero(point.speedupX)),
+    ...activeCandidates.map((row) => (row.stock_comparison ? finiteOrZero(row.ci95?.[1] ?? row.speedup_x) : 0)),
+  );
   const hasComparison = progPoints.some((point) => point.speedupX !== null);
 
   if (waves.length === 0) {
@@ -101,7 +109,7 @@ export function CdrWaveCarryoverPanel({
             </span>
             {latestPeak?.speedupX != null && (
               <span className="ck-pill ck-pill-l2 ck-mono" style={{ fontSize: 9.8 }}>
-                Peak: {latestPeak.speedupX.toFixed(3)}× ({latestPeak.decodeTokS.toFixed(1)} tok/s · {latestPeak.quant})
+                Peak: {latestPeak.speedupX.toFixed(3)}× ({latestPeak.decodeTokS != null ? `${latestPeak.decodeTokS.toFixed(1)} tok/s` : '—'} · {latestPeak.quant})
               </span>
             )}
           </div>
@@ -230,7 +238,7 @@ export function CdrWaveCarryoverPanel({
                   style={{ cursor: 'pointer' }}
                   onClick={() => setSelectedWaveId(pt.waveId)}
                 >
-                  <title>{`${pt.label} (${pt.quant}) · ${pt.decodeTokS.toFixed(1)} tok/s · ${pt.stock && pt.speedupX !== null
+                  <title>{`${pt.label} (${pt.quant}) · ${pt.decodeTokS != null ? `${pt.decodeTokS.toFixed(1)} tok/s` : '—'} · ${pt.stock && typeof pt.stock.decode_tok_s === 'number' && pt.speedupX !== null
                     ? `${pt.speedupX.toFixed(3)}× vs ${pt.stock.decode_tok_s.toFixed(2)} tok/s stock (row ${pt.stock.row + 1})`
                     : 'Stock comparison unavailable'}`}</title>
                   {cy !== null && isSelected && <circle cx={cx} cy={cy} r="12" fill="rgba(37,99,235,0.18)" />}
@@ -245,7 +253,7 @@ export function CdrWaveCarryoverPanel({
                       fontWeight="800"
                       fontFamily="SF Mono,Menlo,monospace"
                     >
-                      {pt.speedupX.toFixed(2)}× ({pt.decodeTokS.toFixed(0)})
+                      {pt.speedupX.toFixed(2)}×{pt.decodeTokS != null ? ` (${pt.decodeTokS.toFixed(0)})` : ''}
                     </text>
                   )}
                   <text
@@ -291,7 +299,7 @@ export function CdrWaveCarryoverPanel({
                 </span>
               )}
               <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 9.6 }}>
-                Shape: {activeWave.dimension_shape}
+                Shape: {formatDimensionShape(activeWave.dimension_shape) ?? safeRenderText(activeWave.dimension_shape, '—')}
               </span>
               <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.6 }}>
                 Target: {activeWave.target_profile} · {activeWave.model}
@@ -311,14 +319,14 @@ export function CdrWaveCarryoverPanel({
               <span className="ck-pill ck-pill-muted ck-mono">
                 {activeWave.evaluated_count}/{activeWave.total_candidates} evaluated · {activeWave.pruned_count} pruned
               </span>
-              {activeWave.pruned_decisions.length > 0 && (
+              {(activeWave.pruned_decisions?.length ?? 0) > 0 && (
                 <button
                   type="button"
                   className="ck-btn ck-btn-ghost"
                   style={{ padding: '3px 9px', fontSize: 10.5 }}
                   onClick={() => setShowPruned((v) => !v)}
                 >
-                  {showPruned ? 'Hide Pruned Reasons' : `Show Pruned (${activeWave.pruned_decisions.length})`}
+                  {showPruned ? 'Hide Pruned Reasons' : `Show Pruned (${activeWave.pruned_decisions?.length ?? 0})`}
                 </button>
               )}
             </div>
@@ -358,15 +366,25 @@ export function CdrWaveCarryoverPanel({
               <tbody>
                 {activeCandidates.map((c) => {
                   const ttft = clientTtftValue(c.ttft_ms, c.ttft_provenance);
-                  const xVal = c.speedup_x ?? 1.0;
+                  const speedupNum = typeof c.speedup_x === 'number' && Number.isFinite(c.speedup_x) ? c.speedup_x : null;
+                  const xVal = speedupNum ?? 1.0;
                   const barPct = Math.min(100, Math.max(4, (xVal / maxSpeedupX) * 100));
                   const basePct = Math.min(100, (1.0 / maxSpeedupX) * 100);
-                  const ciLeft = c.ci95 ? Math.min(100, Math.max(0, (c.ci95[0] / maxSpeedupX) * 100)) : null;
-                  const ciRight = c.ci95 ? Math.min(100, Math.max(0, (c.ci95[1] / maxSpeedupX) * 100)) : null;
+                  const validCi =
+                    Array.isArray(c.ci95) &&
+                    typeof c.ci95[0] === 'number' &&
+                    Number.isFinite(c.ci95[0]) &&
+                    typeof c.ci95[1] === 'number' &&
+                    Number.isFinite(c.ci95[1])
+                      ? c.ci95
+                      : null;
+                  const ciLeft = validCi ? Math.min(100, Math.max(0, (validCi[0] / maxSpeedupX) * 100)) : null;
+                  const ciRight = validCi ? Math.min(100, Math.max(0, (validCi[1] / maxSpeedupX) * 100)) : null;
+                  const vramNum = typeof c.vram_peak_mib === 'number' && Number.isFinite(c.vram_peak_mib) ? c.vram_peak_mib : null;
                   const vramOver =
                     activeProfile.memoryKind === 'discrete_vram' &&
-                    c.vram_peak_mib !== null &&
-                    c.vram_peak_mib > activeProfile.memoryCapValue;
+                    vramNum !== null &&
+                    vramNum > activeProfile.memoryCapValue;
                   return (
                     <tr
                       key={JSON.stringify([c.source, c.id, c.gpu])}
@@ -386,15 +404,15 @@ export function CdrWaveCarryoverPanel({
                         )}
                       </td>
                       <td className="ck-mono" style={{ fontSize: 10.2, color: '#475569' }}>
-                        <span style={{ color: '#1d4ed8' }}>C:</span> {c.stack.C} ·{' '}
-                        <span style={{ color: '#059669' }}>D:</span> {c.stack.D} ·{' '}
-                        <span style={{ color: '#7c3aed' }}>R:</span> {c.stack.R}
+                        <span style={{ color: '#1d4ed8' }}>C:</span> {safeRenderText(c.stack?.C, '—')} ·{' '}
+                        <span style={{ color: '#059669' }}>D:</span> {safeRenderText(c.stack?.D, '—')} ·{' '}
+                        <span style={{ color: '#7c3aed' }}>R:</span> {safeRenderText(c.stack?.R, '—')}
                       </td>
                       <td className="ck-mono" style={{ fontWeight: 800, color: c.eligible ? '#991b1b' : '#94a3b8' }}>
                         {candidateDecodeLabel(c)}
                       </td>
                       <td style={{ minWidth: 210 }}>
-                        {c.stock_comparison && c.speedup_x !== null ? (
+                        {c.stock_comparison && speedupNum !== null ? (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                             <div style={{ position: 'relative', height: 10, background: '#f1f5f9', borderRadius: 5 }}>
                               <div
@@ -406,7 +424,7 @@ export function CdrWaveCarryoverPanel({
                                   width: 1.5,
                                   background: '#64748b',
                                 }}
-                                title={`1.000× matched stock · ${c.stock_comparison.decode_tok_s.toFixed(2)} tok/s`}
+                                title={`1.000× matched stock · ${typeof c.stock_comparison.decode_tok_s === 'number' ? c.stock_comparison.decode_tok_s.toFixed(2) : '—'} tok/s`}
                               />
                               <div
                                 style={{
@@ -416,7 +434,7 @@ export function CdrWaveCarryoverPanel({
                                   background: !c.eligible ? '#dc2626' : xVal >= 1.05 ? '#059669' : '#2563eb',
                                 }}
                               />
-                              {ciLeft !== null && ciRight !== null && (
+                              {ciLeft !== null && ciRight !== null && validCi && (
                                 <div
                                   style={{
                                     position: 'absolute',
@@ -427,13 +445,13 @@ export function CdrWaveCarryoverPanel({
                                     background: '#0f172a',
                                     borderRadius: 2,
                                   }}
-                                  title={`95% CI [${c.ci95![0].toFixed(3)}, ${c.ci95![1].toFixed(3)}]×`}
+                                  title={`95% CI [${validCi[0].toFixed(3)}, ${validCi[1].toFixed(3)}]×`}
                                 />
                               )}
                             </div>
                             <span className="ck-mono" style={{ fontSize: 10, color: '#334155' }}>
-                              <strong>{c.speedup_x.toFixed(3)}×</strong>
-                              {c.ci95 ? ` [${c.ci95[0].toFixed(3)}, ${c.ci95[1].toFixed(3)}]×` : ''}{' '}
+                              <strong>{speedupNum.toFixed(3)}×</strong>
+                              {validCi ? ` [${validCi[0].toFixed(3)}, ${validCi[1].toFixed(3)}]×` : ''}{' '}
                               {c.comparison_baseline ? `vs ${c.comparison_baseline}` : ''}
                             </span>
                           </div>
@@ -442,10 +460,10 @@ export function CdrWaveCarryoverPanel({
                         )}
                       </td>
                       <td className="ck-mono" style={{ color: '#1e40af' }}>
-                        {ttft !== null ? `${ttft.toFixed(2)} ms` : 'Unavailable'}
+                        {ttft !== null && Number.isFinite(ttft) ? `${ttft.toFixed(2)} ms` : 'Unavailable'}
                       </td>
                       <td className="ck-mono" style={{ color: vramOver ? '#dc2626' : '#0f172a', fontWeight: vramOver ? 800 : 500 }}>
-                        {c.vram_peak_mib !== null ? `${c.vram_peak_mib.toLocaleString()} MiB` : '—'}
+                        {vramNum !== null ? `${vramNum.toLocaleString()} MiB` : '—'}
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
@@ -483,7 +501,7 @@ export function CdrWaveCarryoverPanel({
           </div>
 
           {/* Pruned Candidates & Negative-Lesson Drop Reasons */}
-          {showPruned && activeWave.pruned_decisions.length > 0 && (
+          {showPruned && (activeWave.pruned_decisions?.length ?? 0) > 0 && (
             <div
               style={{
                 marginTop: 12,
@@ -495,10 +513,10 @@ export function CdrWaveCarryoverPanel({
               data-testid="wave-pruned-decisions"
             >
               <div style={{ fontSize: 11.2, fontWeight: 800, color: '#92400e', marginBottom: 6 }}>
-                Pruned Combinations &amp; Tactics Ledger Decisions ({activeWave.pruned_decisions.length})
+                Pruned Combinations &amp; Tactics Ledger Decisions ({activeWave.pruned_decisions?.length ?? 0})
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                {activeWave.pruned_decisions.slice(0, 12).map((d, i) => (
+                {(activeWave.pruned_decisions ?? []).slice(0, 12).map((d, i) => (
                   <div key={`${d.candidate_id}-${i}`} style={{ fontSize: 10.6, color: '#451a03' }}>
                     <span className="ck-pill ck-pill-amber" style={{ fontSize: 9, padding: '0 5px', marginRight: 6 }}>
                       {d.kind}

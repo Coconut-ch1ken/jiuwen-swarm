@@ -24,7 +24,7 @@ export function CopyableIdBadge({
   stopPropagation = false,
 }: CopyableIdBadgeProps) {
   const [copied, setCopied] = useState(false);
-  const raw = (value ?? '').trim();
+  const raw = (typeof value === 'string' ? value : value == null ? '' : String(value)).trim();
   if (!raw || raw === '—' || raw === 'pending' || raw === 'unassigned') return null;
 
   const handleCopy = (event: MouseEvent<HTMLButtonElement>) => {

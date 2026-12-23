@@ -41,6 +41,7 @@ def test_completed_wave_writes_cdr_artifacts_readable_by_cockpit(tmp_path, exist
     adapter = FactoryLoopAdapter(extra_store_dirs=[tmp_path])
     report = adapter.wave_cdr_report(directory.name)
     assert report['source'] == 'cdr_report'
+    assert isinstance(report['dimension_shape'], str) and '1 × 1 × 2' in report['dimension_shape']
     assert report['funnel']['patch_count'] == 1
     assert report['funnel']['unique_source_builds'] == 1
     assert [report['funnel'][key] for key in ('after_traits', 'after_ledger', 'selected_top_k')] == [2, 2, 2]

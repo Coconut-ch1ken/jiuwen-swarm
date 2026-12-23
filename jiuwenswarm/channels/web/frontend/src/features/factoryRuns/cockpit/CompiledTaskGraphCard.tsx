@@ -14,12 +14,13 @@ interface CompiledTaskGraphCardProps {
 }
 
 function nodeColors(node: CompiledTaskGraphNode): { fill: string; stroke: string; text: string; badge: string } {
-  const kind = node.kind.toLowerCase();
-  const state = node.state.toLowerCase();
+  const kind = String(node?.kind ?? '').toLowerCase();
+  const state = String(node?.state ?? '').toLowerCase();
+  const nodeId = String(node?.node_id ?? '');
   if (state === 'failed' || state === 'blocked') {
     return { fill: '#fef2f2', stroke: '#dc2626', text: '#991b1b', badge: '#dc2626' };
   }
-  if (kind === 'deliver' || node.node_id.startsWith('deliver') || state === 'done' || state === 'succeeded') {
+  if (kind === 'deliver' || nodeId.startsWith('deliver') || state === 'done' || state === 'succeeded') {
     return { fill: '#ecfdf5', stroke: '#059669', text: '#065f46', badge: '#059669' };
   }
   if (kind === 'integrate' || kind === 'build' || kind === 'implement') {
@@ -43,7 +44,7 @@ export function CompiledTaskGraphCard({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const layout = useMemo(() => layoutTaskGraphNodes(activeGraph), [activeGraph]);
   const selectedNode = useMemo(
-    () => activeGraph?.nodes.find((n) => n.node_id === selectedNodeId) ?? null,
+    () => (activeGraph?.nodes ?? []).find((n) => n.node_id === selectedNodeId) ?? null,
     [activeGraph?.nodes, selectedNodeId],
   );
 
@@ -213,9 +214,9 @@ export function CompiledTaskGraphCard({
                 <span className="ck-pill ck-pill-muted" style={{ fontSize: 9.5 }}>{selectedNode.kind}</span>{' '}
                 <span className="ck-pill ck-pill-l1" style={{ fontSize: 9.5 }}>{selectedNode.state}</span>
                 <div style={{ color: '#475569', marginTop: 3 }}>{selectedNode.title}</div>
-                {selectedNode.depends_on.length > 0 && (
+                {(selectedNode.depends_on?.length ?? 0) > 0 && (
                   <div className="ck-mono" style={{ fontSize: 10, color: '#64748b', marginTop: 2 }}>
-                    depends_on: {selectedNode.depends_on.join(', ')}
+                    depends_on: {(selectedNode.depends_on ?? []).join(', ')}
                   </div>
                 )}
               </div>

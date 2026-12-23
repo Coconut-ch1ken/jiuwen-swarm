@@ -119,7 +119,7 @@ export function CcFactoryPanel({
     setTargetComp(preset.target);
     setVersion(preset.version);
     setSymbolName(preset.symbol);
-    setProfileBindingsText(preset.profile_bindings.join(', '));
+    setProfileBindingsText((preset.profile_bindings ?? []).join(', '));
     setChangesText(preset.changes);
     setPreservesText(preset.preserves);
     setIngestNotice(null);
@@ -131,7 +131,7 @@ export function CcFactoryPanel({
     return entries.filter((entry) => {
       if (statusFilter !== 'all' && entry.status !== statusFilter) return false;
       if (!q) return true;
-      const hay = `${entry.id} ${entry.dir_name} ${entry.description} ${entry.profile_bindings.join(' ')} ${entry.sealed_sha256}`.toLowerCase();
+      const hay = `${entry.id ?? ''} ${entry.dir_name ?? ''} ${entry.description ?? ''} ${(entry.profile_bindings ?? []).join(' ')} ${entry.sealed_sha256 ?? ''}`.toLowerCase();
       return hay.includes(q);
     });
   }, [catalog?.entries, search, statusFilter]);
@@ -217,7 +217,7 @@ export function CcFactoryPanel({
           tone: res.preview.ok ? 'ok' : 'err',
           message: res.preview.ok
             ? `Qualified & sealed draft CCv2 package ${res.preview.cc_id} (${shortDigest(res.preview.sealed_sha256)}) — preview ready before admission.`
-            : `Qualification rejected (${res.preview.outcome}): ${res.preview.reasons.join('; ') || 'see preview details'}`,
+            : `Qualification rejected (${res.preview.outcome}): ${(res.preview.reasons ?? []).join('; ') || 'see preview details'}`,
         });
         onNotify?.(`CC Factory qualification finished: ${res.preview.outcome}`);
         void loadCatalog();
@@ -415,11 +415,11 @@ export function CcFactoryPanel({
                         </div>
                       </td>
                       <td>
-                        <span className={statusPillClass(entry.status)}>{entry.status.replace('_', ' ')}</span>
+                        <span className={statusPillClass(entry.status)}>{String(entry.status ?? 'unknown').replace('_', ' ')}</span>
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                          {entry.profile_bindings.map((binding) => (
+                          {(entry.profile_bindings ?? []).map((binding) => (
                             <span key={binding} className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 10 }}>
                               {binding}
                             </span>
@@ -439,18 +439,18 @@ export function CcFactoryPanel({
                       </td>
                       <td>
                         <div className="ck-mono" style={{ fontSize: 11.5, color: '#0f172a' }}>
-                          Build: <strong>{formatPct(entry.roi.build_pass_rate)}</strong> · Parity:{' '}
-                          <strong>{formatPct(entry.roi.parity_pass_rate)}</strong>
+                          Build: <strong>{formatPct(entry.roi?.build_pass_rate ?? null)}</strong> · Parity:{' '}
+                          <strong>{formatPct(entry.roi?.parity_pass_rate ?? null)}</strong>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 3, flexWrap: 'wrap' }}>
                           <span className="ck-mono" style={{ fontSize: 11, color: '#0369a1' }}>
-                            Δ {formatTokDelta(entry.roi.median_tok_s_delta)}
+                            Δ {formatTokDelta(entry.roi?.median_tok_s_delta ?? null)}
                           </span>
                           <span className="ck-mono" style={{ fontSize: 10.5, color: '#64748b' }}>
-                            ({entry.roi.dispatches} dispatches)
+                            ({entry.roi?.dispatches ?? 0} dispatches)
                           </span>
-                          <span className={roiActionPillClass(entry.roi.recommended_action)} style={{ fontSize: 9.5 }}>
-                            {entry.roi.recommended_action}
+                          <span className={roiActionPillClass(entry.roi?.recommended_action ?? 'hold')} style={{ fontSize: 9.5 }}>
+                            {entry.roi?.recommended_action ?? 'hold'}
                           </span>
                         </div>
                       </td>
@@ -458,11 +458,11 @@ export function CcFactoryPanel({
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
                           <span
                             className={`ck-pill ${
-                              entry.qualification.verdict === 'passed' ? 'ck-pill-l2' : 'ck-pill-muted'
+                              entry.qualification?.verdict === 'passed' ? 'ck-pill-l2' : 'ck-pill-muted'
                             } ck-mono`}
                             style={{ fontSize: 10 }}
                           >
-                            {entry.qualification.outcome} · {entry.qualification.verdict}
+                            {entry.qualification?.outcome ?? 'unqualified'} · {entry.qualification?.verdict ?? 'pending'}
                           </span>
                           {entry.rsi_repair && (
                             <button
@@ -717,14 +717,15 @@ export function CcFactoryPanel({
                 <div className="ck-kv-row">
                   <span>Held-Out Parity Checks</span>
                   <strong className="ck-mono" style={{ color: '#059669' }}>
-                    {preview.parity_summary.held_out_passed}/{preview.parity_summary.held_out_total} held-out ·{' '}
-                    {preview.parity_summary.fault_controls_passed}/{preview.parity_summary.fault_controls_total} fault controls
+                    {preview.parity_summary
+                      ? `${preview.parity_summary.held_out_passed ?? 0}/${preview.parity_summary.held_out_total ?? 0} held-out · ${preview.parity_summary.fault_controls_passed ?? 0}/${preview.parity_summary.fault_controls_total ?? 0} fault controls`
+                      : 'N/A'}
                   </strong>
                 </div>
                 <div className="ck-kv-row">
                   <span>Bundle Files</span>
                   <span className="ck-mono" style={{ fontSize: 11 }}>
-                    {preview.bundle_files.join(', ') || 'none'}
+                    {(preview.bundle_files ?? []).join(', ') || 'none'}
                   </span>
                 </div>
                 <button
@@ -747,9 +748,9 @@ export function CcFactoryPanel({
         <section className="ck-card" data-testid="cc-factory-receipts-card">
           <div className="ck-card-title">
             <span>Qualification &amp; Sealing Receipts (<code>cc_factory.py</code>)</span>
-            <span className="ck-pill ck-pill-muted ck-mono">{catalog?.receipts.length ?? 0} receipts</span>
+            <span className="ck-pill ck-pill-muted ck-mono">{catalog?.receipts?.length ?? 0} receipts</span>
           </div>
-          {(catalog?.receipts.length ?? 0) === 0 ? (
+          {(catalog?.receipts?.length ?? 0) === 0 ? (
             <div style={{ color: '#64748b', fontSize: 12.5, padding: 18, textAlign: 'center' }}>
               No external-repo qualification receipts recorded yet. Use <strong>External-Repo Intake</strong> to
               qualify and preview a draft CCv2 package.
@@ -779,7 +780,9 @@ export function CcFactoryPanel({
                       </span>
                     </td>
                     <td className="ck-mono">
-                      {rec.parity_summary.held_out_passed}/{rec.parity_summary.held_out_total}
+                      {rec.parity_summary
+                        ? `${rec.parity_summary.held_out_passed ?? 0}/${rec.parity_summary.held_out_total ?? 0}`
+                        : '—'}
                     </td>
                     <td>
                       <button type="button" className="ck-src-btn" onClick={() => handleInspectReceipt(rec)}>

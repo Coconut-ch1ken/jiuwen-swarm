@@ -18,41 +18,54 @@ export function RooflineCallout({ x, y, label, markers }: Callout) {
     const node = text.current;
     if (!node?.ownerSVGElement) return;
 
-    const { plotLeft, plotRight, plotTop, plotBottom } = DUAL_ROOFLINE_BOUNDS;
-    const labelBox = node.getBBox();
-    const { width, height } = labelBox;
-    const left = labelBox.x - node.x.baseVal.getItem(0).value;
-    const top = labelBox.y - node.y.baseVal.getItem(0).value;
-    const minX = plotLeft + margin;
-    const maxX = plotRight - width - margin;
-    const minY = plotTop + margin;
-    const maxY = plotBottom - height - margin;
-    const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
-    const obstacles = Array.from(
-      node.ownerSVGElement.querySelectorAll<SVGGraphicsElement>('[data-roofline-marker], text'),
-    ).filter((item) => item !== node && !item.hasAttribute('transform')).map((item) => item.getBBox());
-
-    // Search from the anchor outward, including clamped edges even when the grid misses them.
-    const candidates = [];
-    for (let dy = -Math.ceil((plotBottom - plotTop) / 8); dy <= (plotBottom - plotTop) / 8; dy++) {
-      for (let dx = -Math.ceil((plotRight - plotLeft) / 12); dx <= (plotRight - plotLeft) / 12; dx++) {
-        const boxX = clamp(x - width / 2 + dx * 12, minX, maxX);
-        const boxY = clamp(y - height / 2 + dy * 8, minY, maxY);
-        const endX = clamp(x, boxX, boxX + width);
-        const endY = clamp(y, boxY, boxY + height);
-        const distance = Math.hypot(endX - x, endY - y);
-        if (distance >= 10) candidates.push({ boxX, boxY, endX, endY, distance });
+    try {
+      const { plotLeft, plotRight, plotTop, plotBottom } = DUAL_ROOFLINE_BOUNDS;
+      if (node.x.baseVal.numberOfItems === 0 || node.y.baseVal.numberOfItems === 0) return;
+      const labelBox = node.getBBox();
+      const { width, height } = labelBox;
+      const left = labelBox.x - node.x.baseVal.getItem(0).value;
+      const top = labelBox.y - node.y.baseVal.getItem(0).value;
+      const minX = plotLeft + margin;
+      const maxX = plotRight - width - margin;
+      const minY = plotTop + margin;
+      const maxY = plotBottom - height - margin;
+      const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+      const obstacles: DOMRect[] = [];
+      for (const item of Array.from(
+        node.ownerSVGElement.querySelectorAll<SVGGraphicsElement>('[data-roofline-marker], text'),
+      )) {
+        if (item === node || item.hasAttribute('transform')) continue;
+        try {
+          obstacles.push(item.getBBox());
+        } catch {
+          // Ignore hidden/unrendered SVG elements.
+        }
       }
+
+      // Search from the anchor outward, including clamped edges even when the grid misses them.
+      const candidates = [];
+      for (let dy = -Math.ceil((plotBottom - plotTop) / 8); dy <= (plotBottom - plotTop) / 8; dy++) {
+        for (let dx = -Math.ceil((plotRight - plotLeft) / 12); dx <= (plotRight - plotLeft) / 12; dx++) {
+          const boxX = clamp(x - width / 2 + dx * 12, minX, maxX);
+          const boxY = clamp(y - height / 2 + dy * 8, minY, maxY);
+          const endX = clamp(x, boxX, boxX + width);
+          const endY = clamp(y, boxY, boxY + height);
+          const distance = Math.hypot(endX - x, endY - y);
+          if (distance >= 10) candidates.push({ boxX, boxY, endX, endY, distance });
+        }
+      }
+      const spot = maxX >= minX && maxY >= minY
+        ? candidates.sort((a, b) => a.distance - b.distance).find(({ boxX, boxY }) =>
+            obstacles.every((box) =>
+              boxX + width + margin <= box.x || boxX >= box.x + box.width + margin ||
+              boxY + height + margin <= box.y || boxY >= box.y + box.height + margin,
+            ),
+          )
+        : undefined;
+      setOffset(spot ? { x: spot.boxX - left, y: spot.boxY - top, endX: spot.endX, endY: spot.endY } : undefined);
+    } catch {
+      setOffset(undefined);
     }
-    const spot = maxX >= minX && maxY >= minY
-      ? candidates.sort((a, b) => a.distance - b.distance).find(({ boxX, boxY }) =>
-          obstacles.every((box) =>
-            boxX + width + margin <= box.x || boxX >= box.x + box.width + margin ||
-            boxY + height + margin <= box.y || boxY >= box.y + box.height + margin,
-          ),
-        )
-      : undefined;
-    setOffset(spot ? { x: spot.boxX - left, y: spot.boxY - top, endX: spot.endX, endY: spot.endY } : undefined);
   }, [x, y, label, markers]);
 
   return (

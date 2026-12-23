@@ -1673,3 +1673,192 @@ def test_pr2_cockpit_settings_codex_and_gemini_login_flow(browser, cockpit_clien
     finally:
         context.close()
 
+
+def test_all_cockpit_tabs_never_blank_screen_on_dict_shape_and_degraded_payloads(browser, cockpit_client):
+    """Every Cockpit tab must render cleanly (zero React #31/#310 or white screens) under hostile/degraded payloads."""
+    from playwright.sync_api import expect
+
+    if not (DIST / "index.html").is_file():
+        pytest.skip("Build the Cockpit SPA in jiuwenswarm/channels/web/frontend first")
+
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    base_snap = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    snapshot_calls = {"count": 0}
+
+    hostile_wave = {
+        "wave_id": "gui-wave-crun-deadbeef1234-iter1",
+        "status": "completed",
+        "label": "Hostile CDR Wave",
+        "objective": "Verify dict dimension_shape never crashes React #31",
+        "dimension_shape": {"C": 4, "D": 1, "R": 2},
+        "target_profile": "bluezone-sm89",
+        "model": "granite-4.0-h-tiny",
+        "parent_winner": None,
+        "disjoint": True,
+        "tlc_passed": True,
+        "updated_at": 1766500000,
+        "updated_at_iso": "2026-12-23T15:00:00Z",
+        "files": ["wave-handoff.json", "cdr-filter-report.json"],
+        "stock_baseline_decode": 250.0,
+        "best_candidate_id": "cand-1",
+        "best_quant": "Q4_K_M",
+        "best_decode_tok_s": 310.0,
+        "best_speedup_x": 1.24,
+        "best_vram_mib": 6400.0,
+        "evaluated_count": 1,
+        "total_candidates": 1,
+        "pruned_count": 0,
+        "candidates": [
+            {
+                "id": "cand-1",
+                "quant": "Q4_K_M",
+                "source": "wave",
+                "gpu": None,
+                "target_profile": "bluezone-sm89",
+                "model": "granite-4.0-h-tiny",
+                "stack": {"C": "flash_attn", "D": "Q4_K_M", "R": "ngram"},
+                "decode_tok_s": 310.0,
+                "ttft_ms": 18.2,
+                "vram_peak_mib": 6400.0,
+                "speedup_x": 1.24,
+                "ci95": [1.21, 1.27],
+                "comparison_baseline": "stock",
+                "comparison_text": "1.24x vs stock",
+                "control": False,
+                "evaluated": True,
+                "parity": True,
+                "stage1": True,
+                "eligible": True,
+                "is_pareto": True,
+                "stock_comparison": {"decode_tok_s": 250.0, "row": 0},
+            }
+        ],
+        "pruned_decisions": [],
+    }
+
+    hostile_cdr_report = {
+        "schema": "cdr_filter_report.v1",
+        "source": "cdr_report",
+        "wave_id": hostile_wave["wave_id"],
+        "target_profile": "bluezone-sm89",
+        "status": "completed",
+        "deliveries_budget": 2,
+        "dimension_shape": {"C": 4, "D": 1, "R": 2},
+        "slots": [{"dimension": "compute", "slot_id": "C_compute", "options": ["flash_attn"]}],
+        "funnel": {
+            "raw_total": 8,
+            "after_traits": 6,
+            "rejected_traits": 2,
+            "after_ledger": 4,
+            "rejected_ledger": 2,
+            "selected_top_k": 2,
+            "unique_source_builds": 1,
+            "rejection_samples": [
+                {"stage": "traits", "combo_id": "rej-1", "reason": {"code": "INCOMPAT", "message": "conflict"}}
+            ],
+        },
+        "matrix": [
+            {
+                "combo_id": "cand-1",
+                "choices": {"compute": "flash_attn", "data": "Q4_K_M", "runtime": "ngram"},
+                "predicted_tok_s": 300.0,
+                "actual_tok_s": 310.0,
+                "parity": True,
+                "status": "measured",
+            }
+        ],
+        "effectiveness": {
+            "delivered_combos": 2,
+            "measured_count": 1,
+            "compile_dedup_ratio": 2.0,
+            "filtered_out_combos": 6,
+            "winner_combo_id": "cand-1",
+            "winner_actual_tok_s": 310.0,
+        },
+    }
+
+    def serve(route):
+        req = route.request
+        path = urlsplit(req.url).path
+        if req.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []})
+            return
+        if path == "/api/factory/cockpit/snapshot":
+            snapshot_calls["count"] += 1
+            snap = json.loads(json.dumps(base_snap))
+            # First poll returns empty waves, second+ poll returns hostile dict-shape wave
+            # to exercise CdrMatrixInspectorPanel hooks order (React #310) + dict shape (React #31).
+            waves_list = [] if snapshot_calls["count"] == 1 else [hostile_wave]
+            snap["cdr_waves"] = {
+                "active_profile": {"target_profile": "bluezone-sm89", "model": "granite-4.0-h-tiny", "source": "wave"},
+                "waves": waves_list,
+                "carryover_progression": [],
+            }
+            route.fulfill(json=snap)
+            return
+        if path == f"/api/factory/cockpit/waves/{hostile_wave['wave_id']}/cdr":
+            route.fulfill(json=hostile_cdr_report)
+            return
+        if path == "/api/factory/cockpit/cc-factory/catalog":
+            route.fulfill(json={
+                "schema": "factory.cc-catalog/1",
+                "entries": [],
+                "presets": [],
+                "receipts": [{
+                    "receipt_id": "rcpt-null-parity",
+                    "cc_id": "engine.test",
+                    "version": "1.0.0",
+                    "ok": False,
+                    "outcome": "failed",
+                    "parity_summary": None,
+                    "sealed_sha256": "a" * 64,
+                    "recorded_at": "2026-12-23T15:00:00Z",
+                }],
+                "summary": {"total": 0, "admitted": 0, "receipts": 1},
+            })
+            return
+        if path == "/api/factory/cockpit/model-providers" and req.method == "GET":
+            route.fulfill(json={"schema": "factory.model-pool/1", "providers": {}, "routing": {}, "summary": {}})
+            return
+        if path == "/api/factory/cockpit/models":
+            route.fulfill(json={
+                "schema": "factory.cockpit-models/1",
+                "targets": [{"target_profile": "bluezone-sm89", "label": "Bluezone SM89", "short_name": "Bluezone"}],
+                "models": [{"model_id": "model/granite-4.0-h-tiny", "label": "Granite-4.0-H-Tiny", "compatible_targets": ["bluezone-sm89"], "packs": []}],
+            })
+            return
+        response = cockpit_client.get(path)
+        route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        # 1) Exact failing URL from production: /software-factory#factory/cockpit?loop=benchmark
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=benchmark", wait_until="domcontentloaded")
+        expect(page.get_by_test_id("unified-cockpit-shell")).to_be_visible()
+        # Trigger second snapshot poll so CdrMatrixInspectorPanel transitions from 0 -> 1 waves
+        page.get_by_test_id("cockpit-refresh-btn").click()
+        expect(page.get_by_test_id("cdr-matrix-inspector-panel")).to_be_visible()
+        expect(page.get_by_test_id("cdr-funnel-combinations")).to_contain_text("4×1×2")
+        expect(page.get_by_test_id("cdr-wave-carryover-panel")).to_contain_text("4×1×2")
+
+        # 2) Visit EVERY Cockpit loop tab and verify none crashes or blanks
+        for loop_id in ["optimize", "overview", "factory", "lab", "rsi", "cc_factory", "track_b", "settings"]:
+            page.get_by_test_id(f"cockpit-nav-{loop_id}").click()
+            expect(page.get_by_test_id("unified-cockpit-shell")).to_be_visible()
+            expect(page.get_by_test_id("cockpit-error-boundary")).to_have_count(0)
+            if loop_id == "cc_factory":
+                page.get_by_role("button", name="Qualification Receipts").click()
+                expect(page.get_by_test_id("cc-factory-receipts-card")).to_be_visible()
+
+        assert not page_errors, f"Uncaught page errors across Cockpit tabs: {page_errors}"
+        react_errors = [e for e in console_errors if "Minified React error" in e or "React Error" in e or "CockpitErrorBoundary" in e]
+        assert not react_errors, f"React console errors: {react_errors}"
+    finally:
+        context.close()
+

@@ -1,4 +1,5 @@
 import { cockpitHref } from '../softwareFactoryNav';
+import { safeRenderText } from './CockpitErrorBoundary';
 import type { CockpitLineage, CockpitSnapshot, LiveBenchmarkPoint } from './cockpitApi';
 import {
   E2E_STEPS,
@@ -36,7 +37,7 @@ export function ThreeLoopFlywheelCanvas({
   const activeArc = stepObj.arc;
 
   const campaign = activeContinuousCampaign(snapshot);
-  const genLabel = selectedPoint?.generation_label ?? (selectedLineage ? selectedLineage.lineage_id.slice(0, 12) : 'Standby');
+  const genLabel = selectedPoint?.generation_label ?? (typeof selectedLineage?.lineage_id === 'string' && selectedLineage.lineage_id ? selectedLineage.lineage_id.slice(0, 12) : 'Standby');
   const planId = selectedPoint?.plan_id ?? selectedLineage?.plan_id ?? '—';
   const releaseDigest = selectedPoint?.release_digest ?? selectedLineage?.deliveries?.[0]?.release_digest ?? null;
   const labReqId =
@@ -54,9 +55,9 @@ export function ThreeLoopFlywheelCanvas({
   const ie1h = snapshot?.kpi.ie_per_hour.window_1h.ie_per_hour ?? 0;
   const labBlockedNow = Boolean(selectedPoint && selectedPoint.measured && !selectedPoint.guard_passed && s >= 4);
 
-  const rsiMode = snapshot?.kpi.rsi.mode ?? 'Manual';
-  const pendingApprovals = snapshot?.kpi.rsi.pending_approvals ?? 0;
-  const rsiAutonomy = snapshot?.kpi.rsi.autonomy_level ?? 'A0';
+  const rsiMode = safeRenderText(snapshot?.kpi?.rsi?.mode, 'Manual') || 'Manual';
+  const pendingApprovals = snapshot?.kpi?.rsi?.pending_approvals ?? 0;
+  const rsiAutonomy = safeRenderText(snapshot?.kpi?.rsi?.autonomy_level, 'A0') || 'A0';
   const diagKey = selectedPoint?.rsi_driver?.diagnosis_key ?? null;
   const primaryHandoff = (selectedLineage?.rsi_handoffs?.[0] ?? null) as Record<string, unknown> | null;
   const handoffState = primaryHandoff?.state ? String(primaryHandoff.state) : null;
@@ -494,16 +495,16 @@ export function ThreeLoopFlywheelCanvas({
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <span className="ck-pill ck-pill-bench">Live Product Benchmark</span>
           <span style={{ fontSize: 11.5, color: '#0f172a' }}>
-            {latestCard && latestCard.composite_pct !== null ? (
+            {latestCard && typeof latestCard.composite_pct === 'number' && Number.isFinite(latestCard.composite_pct) ? (
               <>
                 <strong>
                   Latest Certified ({latestCard.generation_label}): RSI composite {latestCard.composite_pct.toFixed(1)}%
                 </strong>{' '}
-                · Decode {measuredDims?.decode.measured ? `${measuredDims.decode.pct}%` : 'N/A'} · TTFT{' '}
-                {measuredDims?.ttft.measured ? `${measuredDims.ttft.pct}%` : 'N/A'} · Mem{' '}
-                {measuredDims?.mem.measured ? `${measuredDims.mem.pct}%` : 'N/A'} · Quality{' '}
-                {measuredDims?.quality.measured ? `${measuredDims.quality.pct}%` : 'N/A'} · P99{' '}
-                {measuredDims?.p99.measured ? `${measuredDims.p99.pct}%` : 'N/A'}
+                · Decode {measuredDims?.decode?.measured ? `${measuredDims.decode.pct}%` : 'N/A'} · TTFT{' '}
+                {measuredDims?.ttft?.measured ? `${measuredDims.ttft.pct}%` : 'N/A'} · Mem{' '}
+                {measuredDims?.mem?.measured ? `${measuredDims.mem.pct}%` : 'N/A'} · Quality{' '}
+                {measuredDims?.quality?.measured ? `${measuredDims.quality.pct}%` : 'N/A'} · P99{' '}
+                {measuredDims?.p99?.measured ? `${measuredDims.p99.pct}%` : 'N/A'}
               </>
             ) : (
               <>

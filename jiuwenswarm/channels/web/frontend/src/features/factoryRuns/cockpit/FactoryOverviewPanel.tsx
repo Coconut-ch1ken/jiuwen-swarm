@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { FileText } from 'lucide-react';
+import { safeRenderText } from './CockpitErrorBoundary';
 import { cockpitApi, type CockpitLineage, type CockpitSnapshot, type LiveBenchmarkPoint } from './cockpitApi';
 import {
   formatHumanMachineId,
@@ -255,14 +256,15 @@ export function FactoryOverviewPanel({
                   </thead>
                   <tbody>
                     {workspaceFiles.map((file) => {
-                      const isContract = file.role === 'intent.contract/2' || file.name.endsWith('contract.yaml');
-                      const isGraph = file.role === 'factory.taskgraph/1' || file.name === 'graph.json';
-                      const directUrl = file.wave_id
-                        ? cockpitApi.waveArtifactUrl(file.wave_id, file.name)
+                      const fileName = typeof file?.name === 'string' ? file.name : '';
+                      const isContract = file?.role === 'intent.contract/2' || fileName.endsWith('contract.yaml');
+                      const isGraph = file?.role === 'factory.taskgraph/1' || fileName === 'graph.json';
+                      const directUrl = file?.wave_id && fileName
+                        ? cockpitApi.waveArtifactUrl(file.wave_id, fileName)
                         : null;
                       return (
-                        <tr key={`${file.wave_id ?? 'handoff'}:${file.name}`}>
-                          <td className="ck-mono" style={{ fontWeight: 700 }}>{file.name}</td>
+                        <tr key={`${file?.wave_id ?? 'handoff'}:${fileName}`}>
+                          <td className="ck-mono" style={{ fontWeight: 700 }}>{fileName || '—'}</td>
                           <td>
                             <span className={`ck-pill ${isContract ? 'ck-pill-l1' : isGraph ? 'ck-pill-l2' : 'ck-pill-muted'}`}>
                               {file.role}
@@ -328,7 +330,7 @@ export function FactoryOverviewPanel({
                 data-testid="factory-intent-contract-preview"
                 style={{ maxHeight: 420, overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
               >
-                {activeContract.content}
+                {safeRenderText(activeContract.content, '')}
               </pre>
             ) : (
               <div
@@ -653,15 +655,15 @@ export function FactoryOverviewPanel({
                                 <time dateTime={rejection.observed_at}>
                                   {new Date(rejection.observed_at).toLocaleString()}
                                 </time>
-                                {rejection.unlinked_ids.length > 0 && (
-                                  <div>No link to this node or its attempts · {rejection.unlinked_ids.join(', ')}</div>
+                                {(rejection.unlinked_ids?.length ?? 0) > 0 && (
+                                  <div>No link to this node or its attempts · {(rejection.unlinked_ids ?? []).join(', ')}</div>
                                 )}
-                                {rejection.stale_ids.length > 0 && (
-                                  <div>Stale for that revision · {rejection.stale_ids.join(', ')}</div>
+                                {(rejection.stale_ids?.length ?? 0) > 0 && (
+                                  <div>Stale for that revision · {(rejection.stale_ids ?? []).join(', ')}</div>
                                 )}
-                                {Object.entries(rejection.parent_observations).map(([id, parent]) => (
+                                {Object.entries(rejection.parent_observations ?? {}).map(([id, parent]) => (
                                   <div key={id} data-testid="factory-runs-evidence-parent" data-variant={id}>
-                                    For {id}, cite parent observation {parent}.
+                                    For {id}, cite parent observation {safeRenderText(parent, '—')}.
                                   </div>
                                 ))}
                                 {rejection.omitted_count > 0 && (

@@ -4,7 +4,8 @@ import {
   type CdrWaveSummary,
   type WaveCdrReportPayload,
 } from './cockpitApi';
-import { matchesBenchmarkScope, type HardwareModelProfileSpec } from './cockpitModel';
+import { formatDimensionShape, matchesBenchmarkScope, type HardwareModelProfileSpec } from './cockpitModel';
+import { safeRenderText } from './CockpitErrorBoundary';
 import { CdrHeatmapReveal } from './CdrHeatmapReveal';
 import { WaveBenchmarkSummary } from './WaveBenchmarkSummary';
 
@@ -89,20 +90,20 @@ export function CdrMatrixInspectorPanel({
     return () => ctrl.abort();
   }, [effectiveWaveId]);
 
-  if (scopedWaves.length === 0) {
-    return null;
-  }
-
   const funnel = report?.funnel;
   const eff = report?.effectiveness;
+  const slots = Array.isArray(report?.slots) ? report.slots : [];
+  const matrixRows = Array.isArray(report?.matrix) ? report.matrix : [];
+  const rejectionSamples = Array.isArray(funnel?.rejection_samples) ? funnel.rejection_samples : [];
   const isNative = report?.source === 'cdr_report';
   const isLiveWave = activeWave?.status === 'running' || report?.status === 'running';
   const patchCount = useMemo(() => {
     if (funnel?.patch_count != null) return funnel.patch_count;
-    if (!report?.slots?.length) return funnel?.unique_source_builds ?? null;
+    if (!slots.length) return funnel?.unique_source_builds ?? null;
     let count = 0;
-    for (const slot of report.slots) {
-      for (const opt of slot.options ?? []) {
+    for (const slot of slots) {
+      for (const opt of slot?.options ?? []) {
+        if (!opt) continue;
         const name = typeof opt === 'string' ? opt : opt.name;
         if (!['', 'stock', 'base', 'default'].includes((name || '').trim().toLowerCase())) {
           count += 1;
@@ -110,7 +111,11 @@ export function CdrMatrixInspectorPanel({
       }
     }
     return count || funnel?.unique_source_builds || null;
-  }, [funnel?.patch_count, funnel?.unique_source_builds, report?.slots]);
+  }, [funnel?.patch_count, funnel?.unique_source_builds, slots]);
+
+  if (scopedWaves.length === 0) {
+    return null;
+  }
   const ledgerAndMemRejected =
     funnel && (funnel.rejected_ledger != null || funnel.rejected_memory != null)
       ? (funnel.rejected_ledger ?? 0) + (funnel.rejected_memory ?? 0)
@@ -180,7 +185,7 @@ export function CdrMatrixInspectorPanel({
               <optgroup label="● Active / Live Waves">
                 {[...liveWaves].reverse().map((w) => (
                   <option key={w.wave_id} value={w.wave_id}>
-                    [LIVE] {w.label || w.wave_id} ({w.dimension_shape || `${w.candidates.length} cands`})
+                    [LIVE] {w.label || w.wave_id} ({formatDimensionShape(w.dimension_shape) || `${w.candidates?.length ?? 0} cands`})
                   </option>
                 ))}
               </optgroup>
@@ -189,7 +194,7 @@ export function CdrMatrixInspectorPanel({
               <optgroup label="Historical Waves (Archived)">
                 {[...historicalWaves].reverse().map((w) => (
                   <option key={w.wave_id} value={w.wave_id}>
-                    [HIST] {w.label || w.wave_id} ({w.dimension_shape || `${w.candidates.length} cands`})
+                    [HIST] {w.label || w.wave_id} ({formatDimensionShape(w.dimension_shape) || `${w.candidates?.length ?? 0} cands`})
                   </option>
                 ))}
               </optgroup>
@@ -298,7 +303,7 @@ export function CdrMatrixInspectorPanel({
                 <div style={{ width: '100%', height: '100%', borderRadius: 999, background: '#2563eb' }} />
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: '#1d4ed8' }}>
-                Across {report.slots.length} CDR slots
+                Across {slots.length} CDR slots
               </div>
             </div>
 
@@ -313,7 +318,7 @@ export function CdrMatrixInspectorPanel({
                 <div style={{ width: '100%', height: '100%', borderRadius: 999, background: '#64748b' }} />
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: '#64748b' }}>
-                Shape: {report.dimension_shape || 'C × D × R'}
+                Shape: {formatDimensionShape(report.dimension_shape) || safeRenderText(report.dimension_shape, 'C × D × R')}
               </div>
             </div>
 
@@ -409,24 +414,24 @@ export function CdrMatrixInspectorPanel({
             <span className="ck-mono">
               Measured = <strong>{eff.measured_count}</strong> / {eff.delivered_combos}
             </span>
-            {eff.winner_actual_tok_s != null && (
+            {typeof eff.winner_actual_tok_s === 'number' && Number.isFinite(eff.winner_actual_tok_s) && (
               <span className="ck-mono" style={{ color: '#047857' }}>
                 Winner: <strong>{eff.winner_combo_id}</strong> ({eff.winner_actual_tok_s.toFixed(2)} tok/s)
               </span>
             )}
-            {funnel.rejection_samples.length > 0 && (
+            {rejectionSamples.length > 0 && (
               <button
                 type="button"
                 className="ck-btn ck-btn-ghost"
                 style={{ marginLeft: 'auto', padding: '2px 8px', fontSize: 11 }}
                 onClick={() => setShowRejections((v) => !v)}
               >
-                {showRejections ? 'Hide' : 'Show'} {funnel.rejection_samples.length} Rejection Samples
+                {showRejections ? 'Hide' : 'Show'} {rejectionSamples.length} Rejection Samples
               </button>
             )}
           </div>
 
-          {showRejections && funnel.rejection_samples.length > 0 && (
+          {showRejections && rejectionSamples.length > 0 && (
             <div style={{ overflowX: 'auto' }}>
               <table className="ck-table" style={{ fontSize: 11 }}>
                 <thead>
@@ -437,17 +442,17 @@ export function CdrMatrixInspectorPanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {funnel.rejection_samples.slice(0, 12).map((rej, idx) => (
+                  {rejectionSamples.slice(0, 12).map((rej, idx) => (
                     <tr key={`${rej.combo_id ?? idx}`}>
-                      <td className="ck-mono">{rej.stage || 'filter'}</td>
+                      <td className="ck-mono">{safeRenderText(rej.stage, 'filter')}</td>
                       <td className="ck-mono">
-                        {rej.choices
+                        {rej.choices && typeof rej.choices === 'object'
                           ? Object.entries(rej.choices)
-                              .map(([k, v]) => `${k}=${v}`)
+                              .map(([k, v]) => `${k}=${safeRenderText(v, '—')}`)
                               .join(' · ')
-                          : rej.combo_id || '—'}
+                          : safeRenderText(rej.combo_id, '—')}
                       </td>
-                      <td>{rej.reason || 'Pruned by pre-compile rule'}</td>
+                      <td>{safeRenderText(rej.reason, 'Pruned by pre-compile rule')}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -456,11 +461,13 @@ export function CdrMatrixInspectorPanel({
           )}
 
           {/* 3. CDR Slot Inventory */}
-          {report.slots.length > 0 && (
+          {slots.length > 0 && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 11 }}>
-              {report.slots.map((slot) => {
-                const slotId = slot.slot_id || slot.name || slot.dimension;
-                const optCount = slot.option_count ?? slot.options.length;
+              {slots.map((slot, slotIdx) => {
+                const dimLabel = safeRenderText(slot?.dimension, 'slot');
+                const slotId = safeRenderText(slot?.slot_id || slot?.name || dimLabel, `slot-${slotIdx}`);
+                const opts = Array.isArray(slot?.options) ? slot.options : [];
+                const optCount = slot?.option_count ?? opts.length;
                 return (
                   <div
                     key={slotId}
@@ -473,20 +480,20 @@ export function CdrMatrixInspectorPanel({
                     }}
                   >
                     <div style={{ fontWeight: 700, color: '#334155', marginBottom: 4 }}>
-                      {slot.dimension.toUpperCase()} · <span className="ck-mono">{slotId}</span> ({optCount})
+                      {dimLabel.toUpperCase()} · <span className="ck-mono">{slotId}</span> ({optCount})
                     </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                      {slot.options.slice(0, 10).map((opt) => {
-                        const label = typeof opt === 'string' ? opt : opt.name;
+                      {opts.slice(0, 10).map((opt, optIdx) => {
+                        const label = typeof opt === 'string' ? opt : safeRenderText(opt && typeof opt === 'object' ? opt.name : opt, `opt-${optIdx}`);
                         return (
-                          <span key={label} className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 10 }}>
+                          <span key={`${label}-${optIdx}`} className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 10 }}>
                             {label}
                           </span>
                         );
                       })}
-                      {slot.options.length > 10 && (
+                      {opts.length > 10 && (
                         <span className="ck-muted" style={{ fontSize: 10 }}>
-                          +{slot.options.length - 10} more
+                          +{opts.length - 10} more
                         </span>
                       )}
                     </div>
@@ -504,7 +511,7 @@ export function CdrMatrixInspectorPanel({
           />
 
           {/* 4. Predicted vs. Actual Matrix Table */}
-          {report.matrix.length > 0 && (
+          {matrixRows.length > 0 && (
             <div style={{ overflowX: 'auto' }}>
               <table className="ck-table" data-testid="cdr-predicted-vs-actual-table">
                 <thead>
@@ -519,10 +526,13 @@ export function CdrMatrixInspectorPanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {report.matrix.slice(0, 24).map((row) => {
+                  {matrixRows.slice(0, 24).map((row) => {
                     const isWinner = eff.winner_combo_id != null && row.combo_id === eff.winner_combo_id;
                     const delta =
-                      row.predicted_tok_s != null && row.actual_tok_s != null
+                      typeof row.predicted_tok_s === 'number' &&
+                      Number.isFinite(row.predicted_tok_s) &&
+                      typeof row.actual_tok_s === 'number' &&
+                      Number.isFinite(row.actual_tok_s)
                         ? row.actual_tok_s - row.predicted_tok_s
                         : null;
                     return (
@@ -533,7 +543,7 @@ export function CdrMatrixInspectorPanel({
                         </td>
                         <td className="ck-mono" style={{ fontSize: 11 }}>
                           {Object.entries(row.choices || {})
-                            .map(([k, v]) => `${k[0].toUpperCase()}:${v}`)
+                            .map(([k, v]) => `${k ? k[0].toUpperCase() : '?'}:${safeRenderText(v, '—')}`)
                             .join(' × ')}
                         </td>
                         <td className="ck-mono">{fmtNum(row.predicted_tok_s, 1)}</td>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Copy, Play, Repeat, Square } from 'lucide-react';
+import { safeRenderText } from './CockpitErrorBoundary';
 import {
   cockpitApi,
   type CdrWavesPayload,
@@ -65,7 +66,7 @@ export function CdrWaveIntakeCard({
   initialParentWinner = '',
   initialContinuousMode = true,
 }: CdrWaveIntakeCardProps) {
-  const initialPreset = PROMPT_PRESETS[defaultProfile];
+  const initialPreset = PROMPT_PRESETS[defaultProfile] ?? PROMPT_PRESETS['bluezone-sm89'];
   const [prompt, setPrompt] = useState(initialPreset.prompt);
   const [targetProfile, setTargetProfile] = useState<HardwareProfileId>(defaultProfile);
   const [dimensionShape, setDimensionShape] = useState(initialPreset.shape);
@@ -159,9 +160,10 @@ export function CdrWaveIntakeCard({
   const compatibleModels = useMemo(() => {
     const all = modelCatalog?.models ?? [];
     if (all.length === 0) return [];
-    const matching = all.filter(
-      (m) => m.compatible_targets.length === 0 || m.compatible_targets.includes(targetProfile),
-    );
+    const matching = all.filter((m) => {
+      const targets = Array.isArray(m?.compatible_targets) ? m.compatible_targets : [];
+      return targets.length === 0 || targets.includes(targetProfile);
+    });
     return sortModelsForTargetProfile(matching.length > 0 ? matching : all, targetProfile);
   }, [modelCatalog, targetProfile]);
 
@@ -176,18 +178,20 @@ export function CdrWaveIntakeCard({
 
   const activePacks = useMemo(() => {
     if (!activeModel) return [];
-    const scoped = activeModel.packs.filter(
-      (p) => !p.compatible_targets.length || p.compatible_targets.includes(targetProfile),
-    );
-    return scoped.length > 0 ? scoped : activeModel.packs;
+    const packs = Array.isArray(activeModel.packs) ? activeModel.packs : [];
+    const scoped = packs.filter((p) => {
+      const targets = Array.isArray(p?.compatible_targets) ? p.compatible_targets : [];
+      return targets.length === 0 || targets.includes(targetProfile);
+    });
+    return scoped.length > 0 ? scoped : packs;
   }, [activeModel, targetProfile]);
 
   const activePack = useMemo(() => {
     if (activePacks.length === 0) return null;
     if (weightQuant !== 'auto') {
       const quantMatch = activePacks.find(
-        (p) => p.quant.toUpperCase() === weightQuant.toUpperCase() && p.staged_locally,
-      ) ?? activePacks.find((p) => p.quant.toUpperCase() === weightQuant.toUpperCase());
+        (p) => String(p?.quant ?? '').toUpperCase() === weightQuant.toUpperCase() && p.staged_locally,
+      ) ?? activePacks.find((p) => String(p?.quant ?? '').toUpperCase() === weightQuant.toUpperCase());
       if (quantMatch) return quantMatch;
     }
     if (selectedPackId) {
@@ -201,7 +205,8 @@ export function CdrWaveIntakeCard({
     setSelectedModelId(newModelId);
     const chosen = compatibleModels.find((m) => m.model_id === newModelId);
     if (chosen) {
-      const preferred = chosen.packs.find((p) => p.staged_locally) ?? chosen.packs[0];
+      const packs = Array.isArray(chosen.packs) ? chosen.packs : [];
+      const preferred = packs.find((p) => p.staged_locally) ?? packs[0];
       setSelectedPackId(preferred?.pack_id ?? '');
     }
   };
@@ -292,11 +297,17 @@ export function CdrWaveIntakeCard({
       const val = `${step.wave_id}:${step.best_candidate_id}`;
       if (seen.has(val)) continue;
       seen.add(val);
+      const tokLabel =
+        typeof step.best_decode_tok_s === 'number' && Number.isFinite(step.best_decode_tok_s)
+          ? `${step.best_decode_tok_s.toFixed(1)} tok/s`
+          : '—';
+      const spdLabel =
+        typeof step.best_speedup_x === 'number' && Number.isFinite(step.best_speedup_x)
+          ? ` · ${step.best_speedup_x.toFixed(3)}×`
+          : '';
       opts.push({
         value: val,
-        label: `${step.label} → ${step.best_candidate_id} (${step.best_decode_tok_s.toFixed(1)} tok/s${
-          step.best_speedup_x ? ` · ${step.best_speedup_x.toFixed(3)}×` : ''
-        })`,
+        label: `${step.label} → ${step.best_candidate_id} (${tokLabel}${spdLabel})`,
       });
     }
     // Also surface certified wave winners even if carryover_progression was empty
@@ -819,13 +830,13 @@ export function CdrWaveIntakeCard({
                     width: '100%',
                   }}
                 >
-                  <div className="ck-mono" style={{ fontWeight: 700 }}>{activeCampaign.error}</div>
+                  <div className="ck-mono" style={{ fontWeight: 700 }}>{safeRenderText(activeCampaign.error, 'Run error')}</div>
                   {(() => {
                     const lastAttempt = activeCampaign.wave_attempts?.[activeCampaign.wave_attempts.length - 1];
                     const hint = describeWaveErrorRemediation({
                       stage: lastAttempt?.stage,
                       errorId: lastAttempt?.error_id,
-                      reason: activeCampaign.error,
+                      reason: safeRenderText(activeCampaign.error, ''),
                       exitCode: lastAttempt?.exit_code,
                     });
                     return hint ? <div style={{ color: '#92400e', marginTop: 3 }}>{hint}</div> : null;
@@ -889,7 +900,7 @@ export function CdrWaveIntakeCard({
           )}
 
           <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 8 }}>
-            {activeCampaign.iterations.map((it) => {
+            {(activeCampaign.iterations ?? []).map((it) => {
               const bg =
                 it.status === 'completed'
                   ? '#d1fae5'

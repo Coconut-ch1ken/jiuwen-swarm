@@ -78,17 +78,17 @@ export function CockpitSettingsPanel({
   const applySnapshot = useCallback(
     (snap: ModelProvidersSnapshot) => {
       setPool(snap);
-      setFailoverEnabled(Boolean(snap.routing.failover_enabled));
-      setRoleModels({ ...(snap.routing.role_models || {}) });
+      setFailoverEnabled(Boolean(snap?.routing?.failover_enabled));
+      setRoleModels({ ...(snap?.routing?.role_models || {}) });
       setSelectedModels((prev) => ({
         codex:
-          snap.routing.default_provider === 'codex' && snap.routing.default_model
+          snap?.routing?.default_provider === 'codex' && snap?.routing?.default_model
             ? snap.routing.default_model
-            : snap.providers.codex?.models?.[0] || prev.codex || 'gpt-6.2-sol',
+            : snap?.providers?.codex?.models?.[0] || prev.codex || 'gpt-6.2-sol',
         gemini:
-          snap.routing.default_provider === 'gemini' && snap.routing.default_model
+          snap?.routing?.default_provider === 'gemini' && snap?.routing?.default_model
             ? snap.routing.default_model
-            : snap.providers.gemini?.models?.[0] || prev.gemini || 'gemini-2.5-pro',
+            : snap?.providers?.gemini?.models?.[0] || prev.gemini || 'gemini-2.5-pro',
       }));
       onPoolUpdated?.(snap);
     },
@@ -113,7 +113,7 @@ export function CockpitSettingsPanel({
 
   // Poll automatically while either provider is in an active OAuth sign-in flow
   const anySigningIn =
-    pool?.providers.codex?.state === 'signing_in' || pool?.providers.gemini?.state === 'signing_in';
+    pool?.providers?.codex?.state === 'signing_in' || pool?.providers?.gemini?.state === 'signing_in';
   useEffect(() => {
     if (!anySigningIn) return;
     const timer = window.setInterval(() => {
@@ -214,7 +214,7 @@ export function CockpitSettingsPanel({
     setBusyProvider(provider);
     setFeedback(null);
     try {
-      await cockpitApi.cancelModelProviderLogin(provider, pool?.providers[provider]?.login_attempt_id);
+      await cockpitApi.cancelModelProviderLogin(provider, pool?.providers?.[provider]?.login_attempt_id);
       setOauthCode('');
       await fetchPool();
     } finally {
@@ -301,7 +301,7 @@ export function CockpitSettingsPanel({
   };
 
   const renderProviderCard = (provider: ModelProviderId) => {
-    const status: ModelProviderStatus | undefined = pool?.providers[provider];
+    const status: ModelProviderStatus | undefined = pool?.providers?.[provider];
     const badge = providerBadgeSpec(status);
     const isActive = summary.activeProvider === provider;
     const isBusy = busyProvider === provider;

@@ -104,7 +104,7 @@ export function LabRequestDetailDrawer({
     try {
       const res = await cockpitApi.exportLabCustody(requestId);
       setCustodyResult(res);
-      onNotify?.(`Exported offline custody bundle ${res.export_id} (${res.files.length} files)`);
+      onNotify?.(`Exported offline custody bundle ${res.export_id} (${res.files?.length ?? 0} files)`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setCustodyError(msg);
@@ -274,7 +274,10 @@ export function LabRequestDetailDrawer({
                 <div className="ck-kv-row">
                   <span>Bundle Size / Files</span>
                   <span className="ck-mono">
-                    {(custodyResult.archive_bytes / 1024).toFixed(1)} KiB · {custodyResult.files.length} files
+                    {typeof custodyResult.archive_bytes === 'number' && Number.isFinite(custodyResult.archive_bytes)
+                      ? `${(custodyResult.archive_bytes / 1024).toFixed(1)} KiB`
+                      : '—'}{' '}
+                    · {custodyResult.files?.length ?? 0} files
                   </span>
                 </div>
                 <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>

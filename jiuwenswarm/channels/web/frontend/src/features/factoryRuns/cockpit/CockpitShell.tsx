@@ -3,6 +3,7 @@ import { FileText, Pause, Play, Plug, RefreshCw, RotateCcw, Search, Settings, Sk
 import { cockpitHref, type CockpitLoop } from '../softwareFactoryNav';
 import { ArtifactModal } from './ArtifactModal';
 import { CcFactoryPanel, type CcFactorySubTab } from './CcFactoryPanel';
+import { CockpitErrorBoundary, safeIsoTimestamp } from './CockpitErrorBoundary';
 import { CockpitKpiBar } from './CockpitKpiBar';
 import { CockpitSettingsPanel } from './CockpitSettingsPanel';
 import { ConnectLabModal } from './ConnectLabModal';
@@ -188,9 +189,11 @@ export function CockpitShell({
           setCcFactorySub(nextSub as CcFactorySubTab);
         }
       }
+      const rawTrace = traceQuery.trim();
+      const safeTrace = rawTrace && /^[A-Za-z0-9_.:-]{1,200}$/.test(rawTrace) ? rawTrace : undefined;
       const nextHash = cockpitHref(nextTab, {
         sub: nextSub,
-        trace: traceQuery.trim() || undefined,
+        trace: safeTrace,
       });
       if (window.location.hash !== nextHash) {
         window.location.hash = nextHash;
@@ -617,7 +620,9 @@ export function CockpitShell({
                       }}
                     >
                       {item.generation_label}
-                      {item.measured && item.composite_pct !== null ? ` (RSI ${item.composite_pct.toFixed(1)}%)` : ''}
+                      {item.measured && typeof item.composite_pct === 'number' && Number.isFinite(item.composite_pct)
+                        ? ` (RSI ${item.composite_pct.toFixed(1)}%)`
+                        : ''}
                     </button>
                   );
                 })
@@ -899,11 +904,13 @@ export function CockpitShell({
         <main className="ck-main">
             {/* Track B parallel workspace: mounted persistently outside Track A BFF gates */}
             <div style={{ display: tab === 'track_b' ? 'block' : 'none' }}>
-              <ParallelRepoFactoryPanel
-                trackB={trackB}
-                onOpenArtifact={(payload) => setModalArtifact(payload)}
-                onNotify={showToast}
-              />
+              <CockpitErrorBoundary scope="Track B Workspace" resetKeys={[tab]} onNavigateHome={() => navigate('overview')}>
+                <ParallelRepoFactoryPanel
+                  trackB={trackB}
+                  onOpenArtifact={(payload) => setModalArtifact(payload)}
+                  onNotify={showToast}
+                />
+              </CockpitErrorBoundary>
             </div>
 
             {tab !== 'track_b' && tab !== 'rsi' && error && (
@@ -911,7 +918,7 @@ export function CockpitShell({
                 <span>
                   <strong>Cockpit telemetry</strong> · {error}{' '}
                   {snapshot
-                    ? `· Stale snapshot from ${new Date(snapshot.generated_at * 1000).toISOString()}`
+                    ? `· Stale snapshot from ${safeIsoTimestamp(snapshot.generated_at)}`
                     : '· Benchmark observations unavailable'}
                 </span>
                 <button type="button" className="ck-btn ck-btn-ghost" onClick={() => void refresh()}>
@@ -999,22 +1006,26 @@ export function CockpitShell({
             )}
 
             {tab === 'optimize' && (
-              <OptimizeMyModelView
-                embedded
-                onOpenDevCockpit={() => navigate('overview')}
-              />
+              <CockpitErrorBoundary scope="Optimize My Model" resetKeys={[tab]} onNavigateHome={() => navigate('overview')}>
+                <OptimizeMyModelView
+                  embedded
+                  onOpenDevCockpit={() => navigate('overview')}
+                />
+              </CockpitErrorBoundary>
             )}
 
             {tab === 'settings' && (
-              <CockpitSettingsPanel
-                onBackToFactory={() => {
-                  setFactorySub('intent');
-                  navigate('factory', 'intent');
-                }}
-                onOpenConnectLab={() => setConnectLabOpen(true)}
-                onNotify={showToast}
-                onPoolUpdated={(snap) => setModelPool(snap)}
-              />
+              <CockpitErrorBoundary scope="Model Account Settings" resetKeys={[tab]} onNavigateHome={() => navigate('overview')}>
+                <CockpitSettingsPanel
+                  onBackToFactory={() => {
+                    setFactorySub('intent');
+                    navigate('factory', 'intent');
+                  }}
+                  onOpenConnectLab={() => setConnectLabOpen(true)}
+                  onNotify={showToast}
+                  onPoolUpdated={(snap) => setModelPool(snap)}
+                />
+              </CockpitErrorBoundary>
             )}
 
             {tab !== 'track_b' && tab !== 'settings' && tab !== 'optimize' && (tab !== 'rsi' && loading && !snapshot ? (
@@ -1022,7 +1033,12 @@ export function CockpitShell({
                 Loading unified 3-Loop Cockpit telemetry…
               </div>
             ) : (
-              <>
+              <CockpitErrorBoundary
+                scope={`Cockpit · ${tab}`}
+                resetKeys={[tab, benchSub, factorySub, labSub, rsiSub, ccFactorySub]}
+                onReset={() => void refresh()}
+                onNavigateHome={tab === 'overview' ? undefined : () => navigate('overview')}
+              >
                 {tab === 'overview' && (
                   <>
                     <CockpitKpiBar
@@ -1145,28 +1161,34 @@ export function CockpitShell({
                     onNotify={showToast}
                   />
                 )}
-              </>
+              </CockpitErrorBoundary>
             ))}
           </main>
         </div>
 
-      <ArtifactModal artifact={modalArtifact} onClose={() => setModalArtifact(null)} onNotify={showToast} />
-      <ConnectLabModal
-        open={connectLabOpen}
-        currentLabStatus={snapshot?.loops.lab.status ?? null}
-        onClose={() => setConnectLabOpen(false)}
-        onSaved={(summary) => {
-          showToast(summary);
-          void refresh();
-        }}
-      />
-      <LineageInspectorModal
-        lineage={resolvedTraceLineage ?? selectedLineage}
-        query={traceQuery}
-        open={lineageModalOpen}
-        onClose={() => setLineageModalOpen(false)}
-        onNavigate={navigate}
-      />
+      <CockpitErrorBoundary scope="Artifact Modal" compact resetKeys={[modalArtifact?.filename]}>
+        <ArtifactModal artifact={modalArtifact} onClose={() => setModalArtifact(null)} onNotify={showToast} />
+      </CockpitErrorBoundary>
+      <CockpitErrorBoundary scope="Connect Lab Modal" compact resetKeys={[connectLabOpen]}>
+        <ConnectLabModal
+          open={connectLabOpen}
+          currentLabStatus={snapshot?.loops.lab.status ?? null}
+          onClose={() => setConnectLabOpen(false)}
+          onSaved={(summary) => {
+            showToast(summary);
+            void refresh();
+          }}
+        />
+      </CockpitErrorBoundary>
+      <CockpitErrorBoundary scope="Lineage Inspector Modal" compact resetKeys={[lineageModalOpen, traceQuery]}>
+        <LineageInspectorModal
+          lineage={resolvedTraceLineage ?? selectedLineage}
+          query={traceQuery}
+          open={lineageModalOpen}
+          onClose={() => setLineageModalOpen(false)}
+          onNavigate={navigate}
+        />
+      </CockpitErrorBoundary>
       {toast && <div className="ck-toast">{toast}</div>}
     </div>
   );

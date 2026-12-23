@@ -26,8 +26,12 @@ import type {
 } from './cockpitApi';
 
 export function candidateDecodeLabel(candidate: CdrWaveCandidate): string {
-  if (candidate.decode_tok_s !== null) return `${candidate.decode_tok_s.toFixed(1)} tok/s`;
-  if (candidate.tier1_decode_tok_s !== undefined) return `${candidate.tier1_decode_tok_s.toFixed(1)} tok/s (Tier 1)`;
+  if (typeof candidate.decode_tok_s === 'number' && Number.isFinite(candidate.decode_tok_s)) {
+    return `${candidate.decode_tok_s.toFixed(1)} tok/s`;
+  }
+  if (typeof candidate.tier1_decode_tok_s === 'number' && Number.isFinite(candidate.tier1_decode_tok_s)) {
+    return `${candidate.tier1_decode_tok_s.toFixed(1)} tok/s (Tier 1)`;
+  }
   if (candidate.screen_status) return '—';
   return candidate.evaluated ? 'Unavailable' : 'Planned';
 }
@@ -559,21 +563,27 @@ export function findMatchingLineage(
   point: LiveBenchmarkPoint | null,
   traceQuery: string,
 ): CockpitLineage | null {
-  const lineages = snapshot?.lineages ?? [];
+  const lineages = Array.isArray(snapshot?.lineages) ? snapshot.lineages : [];
   const q = traceQuery.trim().toLowerCase();
   if (q) {
-    const byTrace = lineages.find((l) =>
-      l.anchors.some((a) => a.toLowerCase().includes(q)) ||
-      (l.task_id ?? '').toLowerCase().includes(q) ||
-      l.lineage_id.toLowerCase().includes(q),
-    );
+    const byTrace = lineages.find((l) => {
+      const anchors = Array.isArray(l?.anchors) ? l.anchors : [];
+      return (
+        anchors.some((a) => typeof a === 'string' && a.toLowerCase().includes(q)) ||
+        (typeof l?.task_id === 'string' && l.task_id.toLowerCase().includes(q)) ||
+        (typeof l?.lineage_id === 'string' && l.lineage_id.toLowerCase().includes(q))
+      );
+    });
     if (byTrace) return byTrace;
   }
   if (point) {
     const keys = [point.lab_request_id, point.run_id, point.plan_id, point.intent_run_id, point.report_sha256].filter(
       (v): v is string => Boolean(v),
     );
-    const hit = lineages.find((l) => keys.some((k) => l.anchors.includes(k)));
+    const hit = lineages.find((l) => {
+      const anchors = Array.isArray(l?.anchors) ? l.anchors : [];
+      return keys.some((k) => anchors.includes(k));
+    });
     if (hit) return hit;
   }
   return lineages[0] ?? null;
@@ -1678,14 +1688,17 @@ export function availableModelsForHardwareProfile(
     }
   }
   for (const entry of catalog?.models ?? []) {
+    const targets = Array.isArray(entry?.compatible_targets) ? entry.compatible_targets : [];
     const compatible =
-      entry.compatible_targets.length === 0 ||
-      entry.compatible_targets.some((t) => t.toLowerCase() === profileId);
+      targets.length === 0 ||
+      targets.some((t) => typeof t === 'string' && t.toLowerCase() === profileId);
     if (!compatible) continue;
-    const idNorm = normalizeBenchmarkModelName(entry.model_id);
-    const labelNorm = normalizeBenchmarkModelName(entry.label);
+    const modelIdStr = typeof entry?.model_id === 'string' ? entry.model_id : '';
+    const labelStr = typeof entry?.label === 'string' ? entry.label : modelIdStr;
+    const idNorm = normalizeBenchmarkModelName(modelIdStr);
+    const labelNorm = normalizeBenchmarkModelName(labelStr);
     if ((idNorm && seen.has(idNorm)) || (labelNorm && seen.has(labelNorm))) continue;
-    const preferredName = labelNorm === idNorm ? entry.label : entry.model_id.replace(/^model\//i, '');
+    const preferredName = labelNorm === idNorm ? labelStr : modelIdStr.replace(/^model\//i, '');
     addModel(preferredName);
   }
 
@@ -2575,7 +2588,7 @@ export function extractRsiDeckModel(snapshot: CockpitSnapshot | null, current = 
   })();
 
   const iteratorSlots = (snapshot?.slots ?? []).filter(
-    (s) => s.loop === 'rsi' || s.direction.includes('rsi'),
+    (s) => s?.loop === 'rsi' || (typeof s?.direction === 'string' && s.direction.includes('rsi')),
   );
 
   return {
@@ -2914,7 +2927,7 @@ export function buildCockpitArtifact(
           {
             autonomy_level: snapshot?.kpi.rsi.autonomy_level ?? 'A0',
             future_links: lineage?.future_links ?? { child_intent_ids: [], admitted_cc_versions: [] },
-            slots: (snapshot?.slots ?? []).filter((s) => s.loop === 'rsi' || s.direction.includes('rsi')),
+            slots: (snapshot?.slots ?? []).filter((s) => s?.loop === 'rsi' || (typeof s?.direction === 'string' && s.direction.includes('rsi'))),
           },
           null,
           2,
@@ -3086,7 +3099,7 @@ export function buildHillClimbTrajectory(
       campaignGroup: w.campaign_group ?? null,
       targetProfile: w.target_profile,
       model: w.model,
-      dimensionShape: w.dimension_shape || '—',
+      dimensionShape: formatDimensionShape(w.dimension_shape) ?? '—',
       parentWinner: w.parent_winner,
       deliveriesStep: stepDeliv,
       cumulativeDeliveries: runningDeliveries,
@@ -3180,7 +3193,7 @@ export function sortModelsForTargetProfile(
   return [...models].sort((a, b) => {
     const diff = rankModel(a) - rankModel(b);
     if (diff !== 0) return diff;
-    return a.label.localeCompare(b.label);
+    return String(a?.label ?? '').localeCompare(String(b?.label ?? ''));
   });
 }
 
@@ -3419,7 +3432,7 @@ export function layoutTaskGraphNodes(graph: ActiveTaskGraphPayload | null | unde
 
   const edges: TaskGraphLayoutEdge[] = [];
   for (const target of positioned) {
-    for (const depId of target.node.depends_on) {
+    for (const depId of target.node?.depends_on ?? []) {
       const src = posById.get(depId);
       if (!src) continue;
       edges.push({
@@ -3439,12 +3452,18 @@ export function layoutTaskGraphNodes(graph: ActiveTaskGraphPayload | null | unde
 export function describeWaveErrorRemediation(params: {
   stage?: string | null;
   errorId?: string | null;
-  reason?: string | null;
+  reason?: unknown;
   exitCode?: number | null;
 }): string | null {
-  const stage = (params.stage ?? '').toLowerCase();
-  const errorId = (params.errorId ?? '').toLowerCase();
-  const reason = (params.reason ?? '').toLowerCase();
+  const stage = (typeof params.stage === 'string' ? params.stage : '').toLowerCase();
+  const errorId = (typeof params.errorId === 'string' ? params.errorId : '').toLowerCase();
+  const reason = (
+    typeof params.reason === 'string'
+      ? params.reason
+      : params.reason && typeof params.reason === 'object'
+        ? JSON.stringify(params.reason)
+        : String(params.reason ?? '')
+  ).toLowerCase();
   const exitCode = params.exitCode;
 
   if (errorId === 'worker_exited' && exitCode === -15) {

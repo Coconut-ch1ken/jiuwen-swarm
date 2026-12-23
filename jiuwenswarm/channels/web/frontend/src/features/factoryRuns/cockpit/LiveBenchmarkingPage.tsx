@@ -37,6 +37,7 @@ import {
 } from './trackB/trackBApi';
 import { CdrWaveCarryoverPanel } from './CdrWaveCarryoverPanel';
 import { CdrMatrixInspectorPanel } from './CdrMatrixInspectorPanel';
+import { CockpitErrorBoundary } from './CockpitErrorBoundary';
 import { HillClimbTrajectoryPanel } from './HillClimbTrajectoryPanel';
 import { KernelProfileCard } from './KernelProfileCard';
 import { RooflineCallout } from './RooflineCallout';
@@ -267,9 +268,10 @@ export function LiveBenchmarkingPage({
 
   const activeCatalogModels = useMemo(() => {
     if (!modelCatalog?.models?.length) return [];
-    return modelCatalog.models.filter(
-      (m) => m.compatible_targets.length === 0 || m.compatible_targets.includes(activeProfile.id),
-    );
+    return modelCatalog.models.filter((m) => {
+      const targets = Array.isArray(m?.compatible_targets) ? m.compatible_targets : [];
+      return targets.length === 0 || targets.includes(activeProfile.id);
+    });
   }, [modelCatalog, activeProfile.id]);
   const isBluezoneSm89 = activeProfile.id === 'bluezone-sm89';
   const campaign = activeContinuousCampaign(snapshot);
@@ -436,8 +438,8 @@ export function LiveBenchmarkingPage({
     }
     return `${activeProfile.id} · Ref ceiling ${activeProfile.defaultDecodeCeilingTokS} tok/s · Feasible below red roof`;
   }, [activeProfile, isBluezoneSm89]);
-  const profileWave = cdrWaves?.waves.find((wave) => profileSource === `wave:${wave.wave_id}`);
-  const profileReceipt = profileWave?.files.includes('wave-handoff.json') ? 'wave-handoff.json' : undefined;
+  const profileWave = (cdrWaves?.waves ?? []).find((wave) => profileSource === `wave:${wave.wave_id}`);
+  const profileReceipt = profileWave?.files?.includes('wave-handoff.json') ? 'wave-handoff.json' : undefined;
   const decodeSources = useWavePlot
     ? measuredSources(visibleWavePoints.map((point) => point.candidate.benchmark_provenance))
     : measuredSources(sparkDecodePoints.map((point) => point.point.dimensions.decode.provenance));
@@ -1558,31 +1560,39 @@ export function LiveBenchmarkingPage({
       )}
 
       {activeKernelProfile && (
-        <KernelProfileCard profile={activeKernelProfile} peakBandwidth={activeProfile.peakBandwidthGBs} />
+        <CockpitErrorBoundary scope="Kernel Profile Card" compact resetKeys={[activeProfile.id, activeProfile.model]}>
+          <KernelProfileCard profile={activeKernelProfile} peakBandwidth={activeProfile.peakBandwidthGBs} />
+        </CockpitErrorBoundary>
       )}
 
       {/* Multi-Run Hill-Climb Trajectory View (Issue #258) */}
-      {cdrWaves && cdrWaves.waves.length > 0 && (
-        <HillClimbTrajectoryPanel
-          waves={cdrWaves.waves}
-          activeProfile={activeProfile}
-          onStartContinuousRun={onOpenWaveIntake}
-          continuousRunLabel={continuousRunLabel}
-        />
+      {(cdrWaves?.waves?.length ?? 0) > 0 && (
+        <CockpitErrorBoundary scope="Hill-Climb Trajectory" compact resetKeys={[activeProfile.id, activeProfile.model]}>
+          <HillClimbTrajectoryPanel
+            waves={cdrWaves?.waves ?? []}
+            activeProfile={activeProfile}
+            onStartContinuousRun={onOpenWaveIntake}
+            continuousRunLabel={continuousRunLabel}
+          />
+        </CockpitErrorBoundary>
       )}
 
       {/* C x D x R Combinatorial Wave Carryover & X-Factor Speedup Panel (Issue #250) */}
-      <CdrWaveCarryoverPanel
-        cdrWaves={cdrWaves}
-        activeProfile={activeProfile}
-        onJumpToIntake={onOpenWaveIntake ? () => onOpenWaveIntake() : undefined}
-      />
+      <CockpitErrorBoundary scope="CDR Wave Carryover" compact resetKeys={[activeProfile.id, activeProfile.model]}>
+        <CdrWaveCarryoverPanel
+          cdrWaves={cdrWaves}
+          activeProfile={activeProfile}
+          onJumpToIntake={onOpenWaveIntake ? () => onOpenWaveIntake() : undefined}
+        />
+      </CockpitErrorBoundary>
 
       {/* CDR Pre-Compile Filter Funnel & Predicted-vs-Actual Reveal (Issue #430) */}
-      <CdrMatrixInspectorPanel
-        waves={cdrWaves?.waves}
-        activeProfile={activeProfile}
-      />
+      <CockpitErrorBoundary scope="CDR Matrix Inspector" compact resetKeys={[activeProfile.id, activeProfile.model]}>
+        <CdrMatrixInspectorPanel
+          waves={cdrWaves?.waves}
+          activeProfile={activeProfile}
+        />
+      </CockpitErrorBoundary>
 
       {(series.length > 0 || (useWavePlot && visibleWavePoints.length > 0)) && (
         <div className="ck-card" data-testid="benchmark-ledger-table">

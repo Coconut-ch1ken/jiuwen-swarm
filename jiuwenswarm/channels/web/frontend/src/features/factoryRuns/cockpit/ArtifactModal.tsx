@@ -21,13 +21,18 @@ export function ArtifactModal({ artifact, onClose, onNotify }: ArtifactModalProp
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [artifact, onClose]);
 
-  const lines = useMemo(() => (artifact ? artifact.content.split('\n') : []), [artifact]);
+  const contentText = artifact
+    ? typeof artifact.content === 'string'
+      ? artifact.content
+      : JSON.stringify(artifact.content ?? '', null, 2)
+    : '';
+  const lines = useMemo(() => (artifact ? contentText.split('\n') : []), [artifact, contentText]);
 
   if (!artifact) return null;
 
   const handleCopy = () => {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      void navigator.clipboard.writeText(artifact.content).catch(() => {});
+      void navigator.clipboard.writeText(contentText).catch(() => {});
     }
     setCopied(true);
     onNotify?.(`Copied ${artifact.filename} source to clipboard`);

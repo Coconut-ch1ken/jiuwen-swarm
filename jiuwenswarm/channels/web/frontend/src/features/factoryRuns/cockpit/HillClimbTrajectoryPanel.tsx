@@ -3,9 +3,11 @@ import { ExternalLink, FileCode2, FileText, TrendingUp, X } from 'lucide-react';
 import { cockpitApi, type CdrWaveSummary } from './cockpitApi';
 import {
   buildHillClimbTrajectory,
+  formatDimensionShape,
   type HardwareModelProfileSpec,
   type HillClimbRunPoint,
 } from './cockpitModel';
+import { safeRenderText } from './CockpitErrorBoundary';
 
 interface HillClimbTrajectoryPanelProps {
   waves: CdrWaveSummary[];
@@ -130,8 +132,8 @@ export function HillClimbTrajectoryPanel({
       pt,
       idx,
       cx: xAt(pt, idx, plotPoints.length),
-      cyDec: pt.bestDecodeTokS !== null ? yDecAt(pt.bestDecodeTokS) : null,
-      cyVram: pt.bestVramMib !== null ? yVramAt(pt.bestVramMib) : null,
+      cyDec: typeof pt.bestDecodeTokS === 'number' && Number.isFinite(pt.bestDecodeTokS) ? yDecAt(pt.bestDecodeTokS) : null,
+      cyVram: typeof pt.bestVramMib === 'number' && Number.isFinite(pt.bestVramMib) ? yVramAt(pt.bestVramMib) : null,
     }));
 
   const decLinePts = measuredWithCoords.filter((x) => x.cyDec !== null);
@@ -336,9 +338,15 @@ export function HillClimbTrajectoryPanel({
               }}
             >
               <title>
-                {`${item.pt.label} · ${item.pt.bestDecodeTokS?.toFixed(1) ?? '—'} tok/s (${
-                  item.pt.deltaDecodeTokS !== null ? `${item.pt.deltaDecodeTokS >= 0 ? '+' : ''}${item.pt.deltaDecodeTokS.toFixed(1)} tok/s` : 'start'
-                }) · Cumul. ${item.pt.cumulativeDeliveries} deliveries · Peak memory ${item.pt.bestVramMib === null ? 'unavailable' : `${item.pt.bestVramMib.toLocaleString()} MiB`}`}
+                {`${item.pt.label} · ${typeof item.pt.bestDecodeTokS === 'number' && Number.isFinite(item.pt.bestDecodeTokS) ? item.pt.bestDecodeTokS.toFixed(1) : '—'} tok/s (${
+                  typeof item.pt.deltaDecodeTokS === 'number' && Number.isFinite(item.pt.deltaDecodeTokS)
+                    ? `${item.pt.deltaDecodeTokS >= 0 ? '+' : ''}${item.pt.deltaDecodeTokS.toFixed(1)} tok/s`
+                    : 'start'
+                }) · Cumul. ${item.pt.cumulativeDeliveries} deliveries · Peak memory ${
+                  typeof item.pt.bestVramMib === 'number' && Number.isFinite(item.pt.bestVramMib)
+                    ? `${item.pt.bestVramMib.toLocaleString()} MiB`
+                    : 'unavailable'
+                }`}
               </title>
               {isSelected && <circle cx={item.cx} cy={item.cyDec!} r="11" fill="rgba(5,150,105,0.18)" />}
               <circle
@@ -439,8 +447,8 @@ export function HillClimbTrajectoryPanel({
                     </div>
                     <div className="ck-mono" style={{ fontSize: 9.6, color: '#64748b' }}>
                       {pt.campaignGroup ? `${pt.campaignGroup} · ` : ''}
-                      shape {pt.dimensionShape}
-                      {pt.parentWinner ? ` · parent: ${pt.parentWinner.slice(0, 38)}` : ' · baseline'}
+                      shape {formatDimensionShape(pt.dimensionShape) ?? safeRenderText(pt.dimensionShape, '—')}
+                      {pt.parentWinner ? ` · parent: ${safeRenderText(pt.parentWinner, '').slice(0, 38)}` : ' · baseline'}
                     </div>
                   </td>
                   <td className="ck-mono" style={{ fontWeight: 700, color: '#334155', whiteSpace: 'nowrap' }}>
@@ -448,10 +456,10 @@ export function HillClimbTrajectoryPanel({
                     <span style={{ color: '#94a3b8', fontWeight: 500, fontSize: 9.8 }}> (+{pt.deliveriesStep})</span>
                   </td>
                   <td className="ck-mono" style={{ fontWeight: 800, color: pt.isMeasured ? '#047857' : '#94a3b8', whiteSpace: 'nowrap' }}>
-                    {pt.bestDecodeTokS !== null ? (
+                    {typeof pt.bestDecodeTokS === 'number' && Number.isFinite(pt.bestDecodeTokS) ? (
                       <>
                         {pt.bestDecodeTokS.toFixed(1)} tok/s
-                        {pt.bestSpeedupX !== null && (
+                        {typeof pt.bestSpeedupX === 'number' && Number.isFinite(pt.bestSpeedupX) && (
                           <span style={{ color: '#2563eb', fontSize: 9.8, marginLeft: 5 }}>({pt.bestSpeedupX.toFixed(3)}×)</span>
                         )}
                       </>
@@ -460,7 +468,7 @@ export function HillClimbTrajectoryPanel({
                     )}
                   </td>
                   <td className="ck-mono" style={{ whiteSpace: 'nowrap', fontWeight: 750 }}>
-                    {pt.deltaDecodeTokS !== null ? (
+                    {typeof pt.deltaDecodeTokS === 'number' && Number.isFinite(pt.deltaDecodeTokS) ? (
                       <span style={{ color: pt.deltaDecodeTokS > 0 ? '#059669' : pt.deltaDecodeTokS < 0 ? '#dc2626' : '#64748b' }}>
                         {pt.deltaDecodeTokS >= 0 ? '+' : ''}
                         {pt.deltaDecodeTokS.toFixed(1)} tok/s
@@ -470,10 +478,10 @@ export function HillClimbTrajectoryPanel({
                     )}
                   </td>
                   <td className="ck-mono" style={{ whiteSpace: 'nowrap', fontSize: 10.4 }}>
-                    {pt.bestVramMib !== null ? (
+                    {typeof pt.bestVramMib === 'number' && Number.isFinite(pt.bestVramMib) ? (
                       <div>
                         <span style={{ fontWeight: 700, color: '#0f172a' }}>{Math.round(pt.bestVramMib).toLocaleString()} MiB</span>
-                        {pt.paretoVramGainMib !== null && pt.paretoVramGainMib !== 0 && (
+                        {typeof pt.paretoVramGainMib === 'number' && Number.isFinite(pt.paretoVramGainMib) && pt.paretoVramGainMib !== 0 && (
                           <span
                             style={{
                               marginLeft: 5,
