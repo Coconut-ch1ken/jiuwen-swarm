@@ -496,3 +496,115 @@ def test_direct_combine_cdr_respects_model_fully_resident_and_out_of_core_traits
     chosen_d = {row['choices'].get('D_cache') for row in report['matrix']}
     assert 'disk_offload' not in chosen_d
     assert 'in_mem_kv' in chosen_d or 'stock' in chosen_d
+
+
+def test_try_direct_combine_cdr_accepts_verified_node_merge_ancestry_and_rejects_unverified_bases(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Stacked lanes from parallel.node_worktree carry a node_merge base_commit != pinned_base."""
+    from jiuwenswarm.factory import parallel
+    from jiuwenswarm.factory.scheduler import host_record
+    from jiuwenswarm.factory.store import Store
+
+    base_repo, base_commit = _make_git_lane(tmp_path, 'base', '', '')
+    wt_a, _ = _make_git_lane(tmp_path, 'lane_a', 'kernel_a.cu', 'int ka() { return 1; }\n', base_repo)
+
+    wt_b = tmp_path / 'wt-lane_b'
+    subprocess.run(['git', 'worktree', 'add', '--detach', str(wt_b), base_commit], cwd=base_repo, check=True)
+    (wt_b / 'kernel_a.cu').write_text('int ka() { return 1; }\n', encoding='utf-8')
+    subprocess.run(['git', 'add', 'kernel_a.cu'], cwd=wt_b, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'factory merge: lane_a'], cwd=wt_b, check=True)
+    merge_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=wt_b, text=True).strip()
+    merge_tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=wt_b, text=True).strip()
+    (wt_b / 'kernel_b.cu').write_text('int kb() { return 2; }\n', encoding='utf-8')
+    subprocess.run(['git', 'add', 'kernel_b.cu'], cwd=wt_b, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'patch-lane_b'], cwd=wt_b, check=True)
+
+    wt_foreign = tmp_path / 'wt-foreign'
+    subprocess.run(['git', 'worktree', 'add', '--detach', str(wt_foreign), base_commit], cwd=base_repo, check=True)
+    (wt_foreign / 'other.txt').write_text('drift\n', encoding='utf-8')
+    subprocess.run(['git', 'add', 'other.txt'], cwd=wt_foreign, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'unrecorded-base'], cwd=wt_foreign, check=True)
+    foreign_base = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=wt_foreign, text=True).strip()
+    (wt_foreign / 'kernel_f.cu').write_text('int kf() { return 3; }\n', encoding='utf-8')
+    subprocess.run(['git', 'add', 'kernel_f.cu'], cwd=wt_foreign, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'patch-foreign'], cwd=wt_foreign, check=True)
+
+    wt_bad = tmp_path / 'wt-bad'
+    subprocess.run(['git', 'worktree', 'add', '--detach', str(wt_bad), merge_commit], cwd=base_repo, check=True)
+    (wt_bad / 'kernel_bad.cu').write_text('int kbad() { return 4; }\n', encoding='utf-8')
+    subprocess.run(['git', 'add', 'kernel_bad.cu'], cwd=wt_bad, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'patch-bad'], cwd=wt_bad, check=True)
+
+    store = Store(tmp_path / 'factory-home')
+    try:
+        tid = 't-node-merge-cdr'
+        store.create_task({'task_id': tid, 'objective': 'combine stacked lanes'})
+        base_rec = {
+            'outcome': 'merged',
+            'base': base_commit,
+            'commit': merge_commit,
+            'tree': merge_tree,
+            'applied': [{'node_id': 'integrate_a', 'diff_sha256': '0' * 64}],
+            'unmerged': [],
+            'resolving': None,
+        }
+        host_record(store, tid, parallel.MERGE_KIND, dict(base_rec, node_id='integrate_b', path=str(wt_b)),
+                    by='controller', module='test', limitations='')
+        host_record(store, tid, parallel.MERGE_KIND,
+                    dict(base_rec, node_id='integrate_bad_unmerged', unmerged=[{'node_id': 'integrate_x'}], path=str(wt_bad)),
+                    by='controller', module='test', limitations='')
+        host_record(store, tid, parallel.MERGE_KIND,
+                    dict(base_rec, node_id='integrate_bad_tree', tree='f' * 40, path=str(wt_bad)),
+                    by='controller', module='test', limitations='')
+        host_record(store, tid, parallel.MERGE_KIND,
+                    dict(base_rec, node_id='integrate_bad_superseded', path=str(wt_bad)),
+                    by='controller', module='test', limitations='')
+        host_record(store, tid, parallel.MERGE_KIND,
+                    {'node_id': 'integrate_bad_superseded', 'outcome': 'conflict', 'base': base_commit},
+                    by='controller', module='test', limitations='')
+
+        receipts = {
+            'integrate_a': {'checkout': str(wt_a), 'base_commit': base_commit[:10]},
+            'integrate_b': {'checkout': str(wt_b), 'base_commit': merge_commit},
+            'integrate_foreign': {'checkout': str(wt_foreign), 'base_commit': foreign_base},
+            'integrate_bad_unmerged': {'checkout': str(wt_bad), 'base_commit': merge_commit},
+            'integrate_bad_tree': {'checkout': str(wt_bad), 'base_commit': merge_commit},
+            'integrate_bad_superseded': {'checkout': str(wt_bad), 'base_commit': merge_commit},
+        }
+        monkeypatch.setattr(
+            scheduler_direct,
+            '_upstream_diff_receipt',
+            lambda _host, _tid, node: receipts.get(node['node_id']),
+        )
+        node = {
+            'node_id': 'combine_cdr',
+            'kind': 'merge',
+            'depends_on': list(receipts.keys()),
+            'capsules': ['scheduler.select_cdr_wave'],
+        }
+        res = scheduler_direct.try_direct_combine_cdr(
+            host=store,
+            task_id=tid,
+            node=node,
+            wave_dir=tmp_path / 'wave-stacked',
+            base_repo=base_repo,
+            base_ref=base_commit,
+            data_slot=SlotSpec(name='D_data', dimension='D', owned_paths=(), options=(SlotOption('stock'),)),
+            runtime_slot=SlotSpec(name='R_runtime', dimension='R', owned_paths=(), options=(SlotOption('stock'),)),
+            deliveries_budget=8,
+            target_profile='bluezone-sm89',
+            predictor=lambda _c: 100.0,
+        )
+        assert res is not None
+        assert res['patch_count'] == 2
+        skipped = {row['node_id']: row['reason'] for row in res['skipped_lanes']}
+        assert skipped == {
+            'integrate_foreign': 'different_pinned_base',
+            'integrate_bad_unmerged': 'different_pinned_base',
+            'integrate_bad_tree': 'different_pinned_base',
+            'integrate_bad_superseded': 'different_pinned_base',
+        }
+    finally:
+        store.close()

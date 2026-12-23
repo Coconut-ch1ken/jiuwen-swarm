@@ -596,6 +596,40 @@ def _extract_sealed_patch(checkout: Path, base_commit: str, head_tree: str | Non
     return raw, hashlib.sha256(raw).hexdigest(), paths
 
 
+def _verified_node_merge_base(host, task_id: str, node_id: str, checkout: Path, base_commit: str, resolved_base: str, variant_matrix) -> bool:
+    """Return True iff ``base_commit`` is a clean latest host-recorded ``node_merge`` commit on ``resolved_base``."""
+    if host is None or not hasattr(host, '_db'):
+        return False
+    from .parallel import merge_records
+
+    try:
+        records = merge_records(host, task_id, node_id)
+        if not records or records[-1].get('outcome') != 'merged':
+            return False
+        rec = records[-1]
+        if rec.get('unmerged') or rec.get('resolving') or not rec.get('applied'):
+            return False
+        rec_base, rec_commit, rec_tree = rec.get('base'), rec.get('commit'), rec.get('tree')
+        if not rec_base or not rec_commit or not rec_tree:
+            return False
+        return (
+            variant_matrix._rev(checkout, f'{rec_base}^{{commit}}') == resolved_base
+            and variant_matrix._rev(checkout, f'{rec_commit}^{{commit}}') == base_commit
+            and variant_matrix._rev(checkout, f'{base_commit}^{{tree}}') == rec_tree
+        )
+    except Exception:
+        return False
+
+
+def _base_matches_pinned(host, task_id: str, dep_id: str, checkout: Path, base: str, resolved_base: str | None, variant_matrix) -> tuple[bool, str]:
+    base_commit = variant_matrix._rev(checkout, f'{base}^{{commit}}')
+    if not resolved_base or base_commit == resolved_base:
+        return True, base_commit
+    if _verified_node_merge_base(host, task_id, dep_id, checkout, base_commit, resolved_base, variant_matrix):
+        return True, base_commit
+    return False, base_commit
+
+
 def _cdr_artifact_id(node):
     name = f'cdr-combine:{node["node_id"]}'
     if node.get('final_contract'):
@@ -734,10 +768,13 @@ def try_direct_combine_cdr(
             skipped_lanes.append({'node_id': dep_id, 'reason': 'checkout_missing'})
             continue
         try:
-            if resolved_base and variant_matrix._rev(checkout, f'{base}^{{commit}}') != resolved_base:
+            ok_base, base_commit = _base_matches_pinned(
+                host, task_id, dep_id, checkout, base, resolved_base, variant_matrix,
+            )
+            if not ok_base:
                 skipped_lanes.append({'node_id': dep_id, 'reason': 'different_pinned_base'})
                 continue
-            raw_patch, sha, touched = _extract_sealed_patch(checkout, base, receipt.get('head_tree'))
+            raw_patch, sha, touched = _extract_sealed_patch(checkout, base_commit, receipt.get('head_tree'))
         except Exception as exc:
             skipped_lanes.append({'node_id': dep_id, 'reason': f'patch_extract_failed: {sanitize(str(exc))[:400]}'})
             continue
@@ -752,7 +789,7 @@ def try_direct_combine_cdr(
         if resolved_repo is None:
             resolved_repo = checkout
         if resolved_base is None:
-            resolved_base = base
+            resolved_base = base_commit
         opt_in_env = _extract_patch_opt_in_env_flags(raw_patch)
         if opt_in_env:
             activated_env_flags[dep_id] = dict(opt_in_env)
