@@ -614,3 +614,28 @@ def test_worker_environment_reroutes_openai_base_url_to_pool_bridge_when_gemini_
     assert env['FACTORY_AGENT_API_KEY_FILE'] == str(bridge_token)
     assert env['FACTORY_REVIEW_API_KEY_FILE'] == str(bridge_token)
 
+
+def test_gemini_oauth_enabled_by_default_ci_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Hard CI guard: Gemini Google OAuth MUST remain enabled by default unless explicitly opted out."""
+    from jiuwenswarm.server.runtime.gemini_subscription.transport import oauth_enabled
+
+    monkeypatch.delenv('FACTORY_GEMINI_ALLOW_OAUTH', raising=False)
+    assert oauth_enabled() is True
+
+    monkeypatch.setenv('FACTORY_GEMINI_ALLOW_OAUTH', '')
+    assert oauth_enabled() is True
+
+    monkeypatch.setenv('FACTORY_GEMINI_ALLOW_OAUTH', '0')
+    assert oauth_enabled() is False
+
+    monkeypatch.delenv('FACTORY_GEMINI_ALLOW_OAUTH', raising=False)
+    app = FastAPI()
+    pool = ModelPoolService(tmp_path / 'pool')
+    attach_cockpit_routes(app, service=FactoryCockpitService(model_pool=pool))
+    client = TestClient(app)
+
+    resp = client.get('/api/factory/cockpit/model-providers')
+    assert resp.status_code == 200
+    assert resp.json()['providers']['gemini']['oauth_enabled'] is True
+
+
