@@ -635,3 +635,61 @@ def test_scheduler_completion_uses_the_accepted_diff_for_integration(prelim):
     assert output == 'change' and check_id == verdict['measurements'][0]['obs_id']
     assert sha256(data).hexdigest() == digest == verdict['measurements'][0]['diff_sha256']
     assert b'+int a = 1;' in data
+
+
+def test_missing_candidate_alias_names_verifier_inputs_path(store, ccs, tmp_path):
+    from test_node_kit_fixtures import classify_capsule
+
+    alias_yaml = """cc: '2'
+id: test.alias_thing
+version: 1.0.0
+bindings:
+  default:
+    kind: native
+    command: ['{python}', '{bundle}/run.py']
+capabilities:
+  verify:
+    does: Check a cited revision.
+    guarantees:
+      - candidate_input_alias:commit
+      - candidate_input_alias:observed_commit
+    takes:
+      commit: {kind: text, optional: true}
+      observed_commit: {kind: text, optional: true}
+    gives:
+      done: json
+      checks: json
+    needs: [python]
+    changes: [process.exec]
+"""
+    alias_py = """import json, sys
+inputs = json.load(sys.stdin)["inputs"]
+rev = inputs.get("commit") or inputs.get("observed_commit") or ""
+ok = len(rev) == 40
+print(json.dumps(dict(outcome="ok", outputs=dict(
+    done=ok,
+    checks=[dict(name="rev", status="pass" if ok else "fail", stage="native CC execution", detail=rev)],
+))))
+"""
+    folder = ccs / 'alias_thing'
+    folder.mkdir(parents=True)
+    (folder / 'cc.yaml').write_text(alias_yaml)
+    (folder / 'run.py').write_text(alias_py)
+    classify_capsule(folder)
+
+    store.advance_decision('t', 0, {'hypothesis': 'h'})
+    plan_patch(store, 't', {'add': [dict(node_id='r', kind='measure', title='rev',
+                                         check={'outputs': [dict(name='rev', kind='evidence',
+                                                                 verifier='test.alias_thing.verify',
+                                                                 stage='native CC execution')]})]}, 0, 1)
+    rev = 'a' * 40
+    record = store.append_observation('t', dict(kind='measurement', values=dict(node_id='r', commit=rev)))
+    checks = NodeChecks(store, ccs_roots=[ccs])
+    with pytest.raises(CheckError, match=r'candidates\.rev\.verifier_inputs') as excinfo:
+        checks.start('t', 'r', refs={'evidence_ids': [record['obs_id']]}, verifier_inputs={}, background=False)
+    assert 'commit, observed_commit' in str(excinfo.value)
+    assert '{"verifier_inputs": {"commit": "<full-commit-sha>"}}' in str(excinfo.value)
+
+    passed = checks.start('t', 'r', refs={'evidence_ids': [record['obs_id']]},
+                          verifier_inputs={'commit': rev}, background=False)
+    assert passed['passed']

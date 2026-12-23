@@ -3623,7 +3623,11 @@ class NodeChecks:
         if aliases:
             keys = [key for key in aliases if key in inputs and key not in entry.get('inputs', {})]
             if not keys:
-                raise CheckError(f'{entry["verifier"]}: supply a cited candidate input via one of {", ".join(aliases)}')
+                raise CheckError(
+                    f'{entry["verifier"]}: pass a cited revision in '
+                    f'candidates.{entry["name"]}.verifier_inputs using one of {", ".join(aliases)} '
+                    f'(e.g. {{"verifier_inputs": {{"{aliases[0]}": "<full-commit-sha>"}}}})'
+                )
             if any(inputs[key] != inputs[keys[0]] for key in aliases if key in inputs):
                 raise CheckError(f'{entry["verifier"]}: candidate input aliases must agree')
             keys = keys[:1]
