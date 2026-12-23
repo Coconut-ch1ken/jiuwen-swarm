@@ -1132,6 +1132,18 @@ def test_issue_453_and_471_active_graph_model_order_and_remote_lab_endpoints(tmp
             cfg = saved.json()['config']
             assert cfg['lab_url'] == f'http://127.0.0.1:{port}' and cfg['has_token'] is True
             assert 'secret-lab-tok-999' not in saved.text
+
+            # This Manager exposes the protected queue and public targets, but
+            # has neither a health endpoint nor a request index.
+            snapshot = client.get('/api/factory/cockpit/snapshot')
+            lab = snapshot.json()['loops']['lab']
+            assert lab['status'] == 'live'
+            assert lab['gateway_capabilities']['queue']
+            assert not lab['gateway_capabilities']['health']
+            assert not lab['gateway_capabilities']['requests']
+            assert lab['queue']['devices'] == [] and lab['queue']['shared_pending'] == 0
+            assert 'unavailable_reason' not in lab['queue']
+            assert 'secret-lab-tok-999' not in snapshot.text
     finally:
         httpd.shutdown()
         httpd.server_close()

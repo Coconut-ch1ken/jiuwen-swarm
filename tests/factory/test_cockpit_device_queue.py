@@ -115,6 +115,10 @@ def test_connect_lab_requires_protected_manager_access(cluster, tmp_path, monkey
     (200, {'raw': '<html>private</html>'}, 'Invalid queue response'),
     (200, {'targets': []}, 'Invalid queue response'),
     (200, {'deliveries': ['private']}, 'Invalid queue response'),
+    (200, {'devices': [dict(target_id='pc', state='idle', queue_depth=2**53)], 'pending': []},
+     'Invalid queue response'),
+    (200, {'devices': [dict(target_id='pc', state='idle', queue_depth=2**53 - 1)],
+           'pending': [dict(request_id='extra', state='queued')]}, 'Invalid queue response'),
     (200, {'devices': [], 'pending': [dict(request_id='test', state='active', target_id={})]},
      'Invalid queue response'),
     (302, {}, 'HTTP 302'),
@@ -139,6 +143,54 @@ def test_connect_lab_rejects_unusable_queue(gateway, monkeypatch, code, body, ex
     lab = client.get('/api/factory/cockpit/lab/requests').json()
     assert not lab['gateway_capabilities']['queue']
     assert lab['queue']['unavailable_reason'] == result['error']
+
+
+@pytest.mark.parametrize('health_status', [404, 503, None])
+@pytest.mark.parametrize('requests_status', [200, 503])
+def test_queue_and_request_index_survive_health_failure(monkeypatch, health_status, requests_status):
+    def remote(url, method, path, **kwargs):
+        if path == '/v1/health':
+            if health_status is None:
+                raise TimeoutError('private')
+            return health_status, {'error': 'private'}
+        if path == '/v1/queue':
+            return 200, {'devices': [], 'pending': [{'request_id': 'job', 'state': 'queued'}]}
+        if path == '/v1/requests':
+            return requests_status, {'requests': ['job']}
+        return 404, {}
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', remote)
+    adapter = cockpit_adapters.LabBridgeAdapter(manager_url='http://lab.test')
+    assert adapter.test_queue_access()['ok']
+    lab = adapter.collect()
+    caps = lab['gateway_capabilities']
+    assert lab['status'] == 'live' and caps['queue']
+    assert not caps['health'] and lab['health'] == {}
+    assert lab['queue']['shared_pending'] == 1
+    assert caps['requests'] == (requests_status == 200)
+    assert [item['request_id'] for item in lab['requests']] == (['job'] if requests_status == 200 else [])
+
+
+@pytest.mark.parametrize('status, body, reason', [
+    (401, {'error': 'private'}, 'HTTP 401'),
+    (200, {'deliveries': []}, 'Only delivery receipts'),
+    (200, {'devices': [], 'pending': 'bad'}, 'Invalid queue response'),
+])
+def test_queue_result_survives_missing_indexes_and_stored_history(monkeypatch, status, body, reason):
+    def remote(url, method, path, **kwargs):
+        if path == '/v1/queue':
+            return status, body
+        return (404 if path == '/v1/health' else 503), {'error': 'private'}
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', remote)
+    adapter = cockpit_adapters.LabBridgeAdapter(manager_url='http://lab.test')
+    stored = [dict(request_id='prior', state='reported', source='factory_sqlite')]
+    lab = adapter.collect(stored_lab_requests=stored)
+    assert lab['requests'] == stored
+    assert reason in lab['queue']['unavailable_reason']
+    assert 'private' not in str(lab)
+    assert lab['gateway_capabilities']['queue'] == adapter.test_queue_access()['ok']
+    assert lab['status'] == ('live' if 'deliveries' in body else 'degraded_file_fallback')
 
 
 def test_cockpit_tracks_real_manager_assignments_and_offline_leases(cluster, tmp_path, monkeypatch):
@@ -215,6 +267,57 @@ def test_queue_only_gateway_keeps_blocked_and_duplicate_jobs_distinct(gateway, m
     assert lab['summary']['online_devices'] == 2
 
 
+def test_request_index_survives_queue_auth_failure_without_health(monkeypatch):
+    def remote(url, method, path, **kwargs):
+        if path == '/v1/requests':
+            return 200, {'requests': ['request-a', {'request_id': 'request-b'}, 'request-a']}
+        if path == '/v1/queue':
+            return 403, {'error': 'private'}
+        return 404, {}
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', remote)
+    lab = cockpit_adapters.LabBridgeAdapter(manager_url='http://lab.test').collect()
+    assert lab['gateway_capabilities']['requests']
+    assert not lab['gateway_capabilities']['queue']
+    assert 'HTTP 403' in lab['queue']['unavailable_reason']
+    assert 'private' not in str(lab)
+    assert sorted(item['request_id'] for item in lab['requests']) == ['request-a', 'request-b']
+    assert lab['summary']['online_devices'] == 0
+
+
+def test_offline_lab_does_not_retry_each_optional_index(monkeypatch):
+    paths = []
+
+    def offline(url, method, path, **kwargs):
+        paths.append(path)
+        raise TimeoutError('private')
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', offline)
+    lab = cockpit_adapters.LabBridgeAdapter(manager_url='http://lab.test').collect()
+    assert sorted(paths) == ['/v1/health', '/v1/queue', '/v1/requests', '/v1/targets']
+    assert lab['status'] == 'degraded_offline'
+    assert 'network' in lab['queue']['unavailable_reason']
+    assert not any(lab['gateway_capabilities'].values())
+
+
+def test_one_bad_mailbox_does_not_hide_other_requests_or_queue(monkeypatch):
+    def remote(url, method, path, **kwargs):
+        if path == '/v1/queue':
+            return 200, {'devices': [], 'pending': []}
+        if path == '/v1/requests':
+            return 200, {'requests': ['good', 'bad']}
+        if path == '/v1/requests/bad/messages':
+            return 200, {'messages': [{'malformed': 'private'}]}
+        return 404, {}
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', remote)
+    stored = [dict(request_id='bad', state='reported', source='factory_sqlite')]
+    lab = cockpit_adapters.LabBridgeAdapter(manager_url='http://lab.test').collect(stored_lab_requests=stored)
+    assert lab['gateway_capabilities']['queue'] and not lab['gateway_capabilities']['requests']
+    assert {r['request_id']: r['source'] for r in lab['requests']} == {'bad': 'factory_sqlite', 'good': 'lab_http'}
+    assert 'private' not in str(lab)
+
+
 @pytest.mark.parametrize('legacy', [True, False])
 def test_bad_or_legacy_device_data_preserves_delivery_history(gateway, legacy):
     client, source = gateway
@@ -283,6 +386,7 @@ def test_overview_distinguishes_device_queue_from_stored_requests(browser, gatew
     collect = cockpit_adapters.FactoryLoopAdapter.collect
     remote = cockpit_adapters._http_json
     queue_response = (401, {})
+    request_response = (401, {})
 
     def with_history(factory):
         data = collect(factory)
@@ -293,7 +397,7 @@ def test_overview_distinguishes_device_queue_from_stored_requests(browser, gatew
 
     def manager(url, method, path, **kwargs):
         if path == '/v1/requests':
-            return 401, {}
+            return request_response
         if path == '/v1/queue':
             return queue_response
         if path == '/v1/targets':
@@ -347,6 +451,54 @@ def test_overview_distinguishes_device_queue_from_stored_requests(browser, gatew
         expect(page.get_by_test_id('factory-runs-lab-shared-pending')).to_contain_text('Shared pending · 0')
         expect(notice).to_have_count(0)
         expect(page.get_by_role('button', name='Open records (2)')).to_be_visible()
+        index_notice = page.get_by_test_id('factory-runs-lab-history-unavailable')
+        expect(index_notice).to_contain_text('history may be incomplete')
+        expect(page.get_by_test_id('factory-runs-lab-manager-status')).to_have_text('Last snapshot')
+        request_response = (200, {'requests': []})
+        page.get_by_test_id('cockpit-refresh-btn').click()
+        expect(index_notice).to_have_count(0)
+    finally:
+        page.close()
+
+
+@pytest.mark.skipif(not (ux.DIST / 'index.html').is_file(), reason='Build the Cockpit SPA first')
+def test_unindexed_receipts_stay_separate_from_request_history(browser, gateway, monkeypatch):
+    from playwright.sync_api import expect
+
+    client, queue = gateway
+    queue['deliveries'].extend([
+        dict(request_id='old', target_id='spark-b', state='reported', stale=True),
+        dict(request_id='req-assigned', target_id='pc-a', state='waiting', stale=True),
+    ])
+    remote = cockpit_adapters._http_json
+    index = (503, {})
+
+    def manager(url, method, path, **kwargs):
+        if path == '/v1/health':
+            return 404, {}
+        if path == '/v1/requests':
+            return index
+        return remote(url, method, path, **kwargs)
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', manager)
+    page = browser.new_page(service_workers='block')
+    try:
+        page.route('**/*', ux.OfflineCockpit(client).route)
+        page.route_web_socket('**/*', lambda socket: socket.close())
+        page.goto(ux.OFFLINE_ORIGIN + '/software-factory/cockpit?loop=lab')
+        expect(page.get_by_test_id('factory-runs-lab-manager-status')).to_have_text('Queue live')
+        expect(page.get_by_test_id('factory-runs-lab-history-unavailable')).to_be_visible()
+        page.get_by_test_id('factory-runs-lab-receipts-toggle').click()
+        rows = page.get_by_test_id('factory-runs-lab-receipt')
+        expect(rows).to_have_count(2)
+        expect(rows.first).to_contain_text('bluezone-0')
+        expect(rows.last).to_contain_text('Last recorded')
+        expect(page.get_by_role('button', name='Reported (0)')).to_be_visible()
+        index = (200, {'requests': ['req-assigned']})
+        page.get_by_test_id('cockpit-refresh-btn').click()
+        expect(rows).to_have_count(1)
+        expect(rows.first).to_contain_text('spark-b')
+        expect(page.get_by_test_id('factory-runs-lab-history-unavailable')).to_have_count(0)
     finally:
         page.close()
 

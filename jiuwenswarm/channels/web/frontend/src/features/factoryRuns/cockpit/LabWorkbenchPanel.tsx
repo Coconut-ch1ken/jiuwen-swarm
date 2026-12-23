@@ -19,6 +19,7 @@ import { LabRequestDetailDrawer } from './LabRequestDetailDrawer';
 
 interface LabWorkbenchPanelProps {
   snapshot: CockpitSnapshot | null;
+  snapshotStale?: boolean;
   subTab: LabSubTab;
   selectedRequestId: string | null;
   onSelectRequest: (reqId: string) => void;
@@ -104,6 +105,7 @@ function DeviceQueue({ devices, shared }: { devices: LabDevice[]; shared?: numbe
 
 export function LabWorkbenchPanel({
   snapshot,
+  snapshotStale = false,
   subTab,
   selectedRequestId,
   onSelectRequest,
@@ -116,6 +118,23 @@ export function LabWorkbenchPanel({
 
   const labLoop = snapshot?.loops.lab;
   const requests = useMemo(() => labLoop?.requests ?? [], [labLoop?.requests]);
+  // Queue receipts can outlive an offline worker. Keep them separate from
+  // indexed requests so they never count as verified reports or active jobs.
+  const receipts = useMemo(() => {
+    const indexed = new Set(requests.map((request) => request.request_id));
+    const missing = new Map<string, { target: string; state: string; stale: boolean }>();
+    for (const row of labLoop?.queue?.deliveries ?? []) {
+      const id = row.request_id;
+      if (typeof id !== 'string' || !id || indexed.has(id)) continue;
+      if (missing.has(id) && row.stale === true) continue;
+      missing.set(id, {
+        target: typeof row.target_id === 'string' ? row.target_id : 'Unknown target',
+        state: typeof row.state === 'string' ? row.state : 'Unknown state',
+        stale: row.stale === true,
+      });
+    }
+    return [...missing];
+  }, [labLoop?.queue?.deliveries, requests]);
   const series = useMemo(() => snapshot?.live_benchmark.series ?? [], [snapshot?.live_benchmark.series]);
 
   const pointsByReqId = useMemo(() => {
@@ -150,8 +169,12 @@ export function LabWorkbenchPanel({
   const labBadge = capabilityBadgeMeta(labLoop?.status ?? 'degraded_offline');
   const queue = labQueueSummary(snapshot);
   const activeRequests = filterLabRequests(requests, 'active', pointsByReqId);
+  const gwCaps = labLoop?.gateway_capabilities;
+  const historyUnavailable = gwCaps?.requests === false;
   const activeLabel =
-    !queue.available || activeRequests.some((r) => r.source === 'factory_sqlite') ? 'Open records' : 'Active';
+    !queue.available || historyUnavailable || activeRequests.some((r) => r.source === 'factory_sqlite')
+      ? 'Open records'
+      : 'Active';
   const devices = labLoop?.queue?.devices;
   const hardwareLabel = devices ? 'Lab Manager device routing' : snapshot?.live_benchmark.roofline.hardware_label;
 
@@ -162,7 +185,8 @@ export function LabWorkbenchPanel({
   const totalDiags = requests.reduce((sum, r) => sum + (r.diagnosis_count ?? 0), 0);
   const latestDiagReq = requests.find((r) => (r.diagnosis_count ?? 0) > 0) ?? null;
 
-  const gwCaps = labLoop?.gateway_capabilities;
+  const liveLabel = queue.available ? 'Queue live' : gwCaps?.health ? 'Health reachable' : 'Lab data available';
+  const managerLabel = labLoop?.status === 'live' ? liveLabel : labBadge.label;
   const targets = labLoop?.targets ?? [];
   const leases = devices?.filter((device) => device.lease_owner === activeRequest?.request_id);
   const lease = leases?.find((device) => device.target_id === activeRequest?.target_id)
@@ -215,7 +239,7 @@ export function LabWorkbenchPanel({
           </span>
         )}
         <span className={`ck-pill ${labBadge.pillClass}`}>
-          {labLoop?.source ?? 'offline'} · {labBadge.label}
+          {labLoop?.source ?? 'offline'} · {snapshotStale ? 'Last snapshot' : labBadge.label}
         </span>
         <span className="ck-pill ck-pill-muted ck-mono" data-testid="factory-runs-lab-device-count">
           {queue.available
@@ -246,10 +270,26 @@ export function LabWorkbenchPanel({
       <div>
         <div className="ck-card-title">
           <span>Tier 2 · Lab Manager (Gateway, Queue, Index &amp; Custody)</span>
-          <span className={`ck-pill ${labBadge.pillClass}`} data-testid="factory-runs-lab-manager-status">
-            {labLoop?.status === 'live' ? (queue.available ? 'Queue live' : 'Health reachable') : labBadge.label}
+          <span className={`ck-pill ${snapshotStale ? 'ck-pill-muted' : labBadge.pillClass}`} data-testid="factory-runs-lab-manager-status">
+            {snapshotStale ? 'Last snapshot' : managerLabel}
           </span>
         </div>
+
+        {receipts.length > 0 && (
+          <details data-testid="factory-runs-lab-unindexed-receipts">
+            <summary data-testid="factory-runs-lab-receipts-toggle">
+              Delivery receipts without request details ({receipts.length})
+            </summary>
+            <ul className="ck-lab-table-scroll">
+              {receipts.map(([id, receipt]) => (
+                <li key={id} data-testid="factory-runs-lab-receipt" data-variant={id}>
+                  <code>{id}</code> · {receipt.target} · {receipt.state}
+                  {receipt.stale && ' · Last recorded'}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
 
         <div className="ck-filter-bar" data-testid="lab-manager-filters">
           {(
@@ -292,7 +332,9 @@ export function LabWorkbenchPanel({
               {filteredRequests.length === 0 ? (
                 <tr>
                   <td colSpan={4} style={{ textAlign: 'center', color: '#64748b', padding: 18 }}>
-                    No Lab Manager requests match the current filter.
+                    {historyUnavailable && !requests.length
+                      ? 'No stored request details available.'
+                      : 'No Lab Manager requests match the current filter.'}
                   </td>
                 </tr>
               ) : (
@@ -770,7 +812,12 @@ export function LabWorkbenchPanel({
       {subTab !== 'reports' && !queue.available && (
         <div className="ck-banner-notice" data-testid="factory-runs-lab-queue-unavailable">
           Live queue unavailable. {labLoop?.queue?.unavailable_reason ?? 'Check the Manager connection in Connect Lab.'}
-          {requests.length > 0 && ' Requests show their last recorded status.'}
+          {historyUnavailable && requests.length > 0 && ' Requests show their last recorded status.'}
+        </div>
+      )}
+      {historyUnavailable && (queue.available || subTab === 'reports') && (
+        <div className="ck-banner-notice" data-testid="factory-runs-lab-history-unavailable">
+          The Lab request index is unavailable. Request history may be incomplete.
         </div>
       )}
       {devices && subTab !== 'reports' && <DeviceQueue devices={devices} shared={labLoop?.queue?.shared_pending} />}

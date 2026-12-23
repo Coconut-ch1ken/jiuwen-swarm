@@ -1120,6 +1120,7 @@ export function CockpitShell({
                 {tab === 'lab' && (
                   <LabWorkbenchPanel
                     snapshot={snapshot}
+                    snapshotStale={Boolean(error) || paused}
                     subTab={labSub}
                     selectedRequestId={selectedLabRequestId ?? selectedPoint?.lab_request_id ?? null}
                     onSelectRequest={(reqId) => setSelectedLabRequestId(reqId)}

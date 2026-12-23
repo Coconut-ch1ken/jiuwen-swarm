@@ -25,3 +25,29 @@ wave `gui-wave-crun-b7572790dc80-iter1` failed in Factory with
 The 22 requested entries came from Factory SQLite, most recently December 17.
 No new live wave was started. Repeat V4 on the integrated deployment before
 claiming handoff.
+
+## 2026-12-23 · Independent Lab endpoint failures
+
+Tested the follow-up to `458116562` on Linux arm64 and in a local preview with
+M2 `c450c8601`. The SHA-256 of `git diff --binary 458116562 HEAD -- jiuwenswarm tests`
+for this follow-up is `0525fc6828d36394f410fdfd748c666f4993832e68ebb2ae9de7419532936594`.
+
+- V1 and V2 reproduced ten failures before the change. All 34 checks in
+  `test_cockpit_device_queue.py` and
+  `test_cockpit_tailnet_server.py::test_issue_453_and_471_active_graph_model_order_and_remote_lab_endpoints`
+  passed on the M2 preview with a built SPA. The HTTP stub omits health and
+  request discovery. Testing the connection and saving it both preserve the
+  empty live queue. Chromium confirmed recovery from missing history and
+  kept unindexed receipts separate from reported results.
+- The preview passed TypeScript, Vite, 30 frontend checks (the three scripts
+  in the plan plus `test:cockpit-crash-safety`) and all four tests in
+  `tests/factory/test_deterministic_agent_replay_e2e.py`.
+- Running the plan with `tests/factory/test_cockpit_delivery_origin.py` added
+  passed all 407 tests on the PR branch. The M2 preview gave 412 passes and
+  one failure. The same
+  `test_full_wave_can_publish_its_winner` failed on unchanged M2. Its fixture
+  expects `link-resident` when the dispatcher calls `profile`.
+- V4 remains open. A read-only check of the deployed Cockpit on port 19212
+  returned 50 records with health available and both queue and request
+  capabilities unavailable. Port 19210 required operator authentication.
+  No deployment or live GPU submission was made.
