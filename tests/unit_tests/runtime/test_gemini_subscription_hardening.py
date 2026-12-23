@@ -99,10 +99,14 @@ def test_p0_2_host_oauth_ignored_and_never_copied(tmp_path: Path, monkeypatch: p
     assert 'example.org' not in json.dumps(st)
 
 
-def test_p0_2_oauth_disabled_by_default_and_ignores_disk_creds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_p0_2_oauth_enabled_by_default_and_can_opt_out_via_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv('FACTORY_GEMINI_ALLOW_OAUTH', raising=False)
     monkeypatch.delenv('GEMINI_API_KEY', raising=False)
     monkeypatch.delenv('GOOGLE_GENAI_USE_VERTEXAI', raising=False)
+    assert oauth_enabled() is True
+
+    # Explicit opt-out disables OAuth and ignores on-disk OAuth credentials.
+    monkeypatch.setenv('FACTORY_GEMINI_ALLOW_OAUTH', '0')
     assert oauth_enabled() is False
 
     profile = tmp_path / 'profile'

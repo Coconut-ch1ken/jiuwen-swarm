@@ -122,8 +122,11 @@ class GeminiCliError(RuntimeError):
 
 
 def oauth_enabled() -> bool:
-    """Default-off gate for Gemini CLI Google OAuth flows."""
-    return (os.environ.get('FACTORY_GEMINI_ALLOW_OAUTH') or '').strip().lower() in {'1', 'true'}
+    """Gate for Gemini CLI Google OAuth flows (enabled by default; set FACTORY_GEMINI_ALLOW_OAUTH=0 to opt out)."""
+    raw = os.environ.get('FACTORY_GEMINI_ALLOW_OAUTH')
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in {'0', 'false', 'no', 'off'}
 
 
 def validate_model_id(model: object) -> str:
