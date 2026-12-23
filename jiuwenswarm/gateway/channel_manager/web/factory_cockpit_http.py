@@ -439,7 +439,8 @@ class FactoryCockpitService:
             res = self.continuous_controller.stop_after_current(campaign_id)
             return self._public_continuous_payload(res)
         except KeyError as exc:
-            raise HTTPException(404, str(exc)) from None
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(404, detail) from None
 
     def wave_artifact_path(self, wave_id: str, filename: str):
         try:

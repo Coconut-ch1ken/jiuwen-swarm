@@ -60,6 +60,7 @@ jobs:
             tests/factory/test_inspector_evidence_scope.py \
             tests/factory/test_cdr_matrix_pipeline.py \
             tests/factory/test_cockpit_launch_unblock.py \
+            tests/factory/test_cockpit_stop_persisted_campaign.py \
             tests/factory/test_cockpit_issue_448.py \
             tests/factory/test_cockpit_model_catalog.py \
             tests/factory/test_gui_wave_objective_model_binding.py \
