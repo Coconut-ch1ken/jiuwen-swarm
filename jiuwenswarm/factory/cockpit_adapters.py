@@ -41,6 +41,7 @@ from .cockpit_schema import (
     parse_timestamp,
 )
 from .cockpit_slots import SlotRegistry, default_slot_registry
+from .contract import atomic_json
 from .lab_manager import PAIRED_VERIFICATION_EXTENSION, LabManager, package_run_id, paired_stock_arm
 from .redact import sanitize
 from .store import FactoryError, NotFound, Store
@@ -5104,10 +5105,140 @@ class ContinuousRunController:
                 if not self._save_campaign(camp) or camp['status'] in {'completed', 'stopped_gracefully'}:
                     return
 
+    @staticmethod
+    def _is_wave_lock_held(wave_root: Path, wave_id: str | None) -> bool:
+        """True when a live worker process holds the non-blocking flock for ``wave_id``."""
+        if not wave_id or not isinstance(wave_id, str) or not SAFE_WAVE_ID.fullmatch(wave_id):
+            return False
+        try:
+            import fcntl
+        except ImportError:
+            return False
+        lock_path = wave_root / f'.gui-wave-{wave_id}.lock'
+        if not lock_path.is_file() or lock_path.is_symlink():
+            return False
+        try:
+            fd = os.open(lock_path, os.O_RDONLY)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+
+    def _find_persisted_campaign_path(self, campaign_id: str) -> Path | None:
+        """Locate the newest safe persisted ``.campaigns/<campaign_id>.json`` across known roots."""
+        if not isinstance(campaign_id, str) or not re.fullmatch(r'crun-[a-f0-9]{12}', campaign_id):
+            return None
+        roots: list[Path] = []
+        if self._wave_executor is not None:
+            roots.append(self._wave_executor.root)
+        if self._factory is not None:
+            roots.extend(self._factory._extra_store_roots())
+        seen_paths: set[Path] = set()
+        best_path: Path | None = None
+        best_updated = -1.0
+        for root in roots:
+            if not root.is_dir():
+                continue
+            candidates: list[Path] = [root / '.campaigns' / f'{campaign_id}.json']
+            try:
+                candidates.extend(root.glob(f'*/.campaigns/{campaign_id}.json'))
+            except OSError:
+                pass
+            for path in candidates:
+                if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+                    continue
+                if not path.is_file():
+                    continue
+                try:
+                    resolved = path.resolve()
+                except OSError:
+                    continue
+                if resolved in seen_paths:
+                    continue
+                seen_paths.add(resolved)
+                camp = _read_json_file(path)
+                if (not isinstance(camp, dict)
+                        or camp.get('schema') != 'factory.continuous-run/1'
+                        or camp.get('campaign_id') != campaign_id):
+                    continue
+                updated = engineering_report._number(camp.get('updated_at'))
+                score = float(updated) if updated is not None else 0.0
+                if best_path is None or score >= best_updated:
+                    best_path = path
+                    best_updated = score
+        return best_path
+
+    def _stop_persisted_campaign_locked(self, campaign_id: str) -> dict[str, Any] | None:
+        """Gracefully stop or clean up a persisted campaign not tracked in this process's memory."""
+        path = self._find_persisted_campaign_path(campaign_id)
+        if path is None:
+            return None
+        camp = _read_json_file(path)
+        if (not isinstance(camp, dict)
+                or camp.get('schema') != 'factory.continuous-run/1'
+                or camp.get('campaign_id') != campaign_id):
+            return None
+        wave_root = path.parent.parent
+        now = time.time()
+        camp['stop_after_current'] = True
+        iterations = camp.get('iterations') if isinstance(camp.get('iterations'), list) else []
+        running_wave_ids = [
+            str(it.get('wave_id'))
+            for it in iterations
+            if isinstance(it, dict) and it.get('status') == 'running' and it.get('wave_id')
+        ]
+        if not running_wave_ids and camp.get('wave_id'):
+            running_wave_ids.append(str(camp['wave_id']))
+        worker_alive = any(self._is_wave_lock_held(wave_root, wid) for wid in running_wave_ids)
+
+        for it in iterations:
+            if not isinstance(it, dict):
+                continue
+            if it.get('status') == 'pending':
+                it['status'] = 'skipped'
+                it['note'] = 'Halted cleanly via Stop After Current Run'
+
+        status = camp.get('status')
+        if status == 'queued':
+            camp['status'] = 'stopped_gracefully'
+        elif status in {'running', 'stopping_after_current'}:
+            if worker_alive:
+                camp['status'] = 'stopping_after_current'
+            else:
+                for it in iterations:
+                    if isinstance(it, dict) and it.get('status') == 'running':
+                        it['status'] = 'failed'
+                        it['finished_at'] = now
+                        it['note'] = 'Interrupted by Cockpit server restart (worker process exited)'
+                for row in camp.get('wave_attempts') or ():
+                    if isinstance(row, dict) and row.get('status') == 'running':
+                        row.update(
+                            attempts.diagnostic('worker_exited', row.get('stage') or 'worker'),
+                            status='abandoned',
+                            terminal=False,
+                            finished_at=now,
+                        )
+                camp['status'] = 'stopped_gracefully'
+        camp['updated_at'] = now
+        camp['updated_at_iso'] = iso_utc(now)
+        atomic_json(path, sanitize(camp))
+        return self._snapshot_campaign(camp)
+
     def stop_after_current(self, campaign_id: str) -> dict[str, Any]:
         with self._lock:
             camp = self._campaigns.get(campaign_id)
             if camp is None:
+                persisted = self._stop_persisted_campaign_locked(campaign_id)
+                if persisted is not None:
+                    return persisted
                 raise KeyError(f'Unknown continuous run campaign: {campaign_id}')
             camp['stop_after_current'] = True
             if camp['status'] == 'queued':
